@@ -29,7 +29,7 @@
     <thead><tr><th>When</th><th>Meal</th><th class="num">Served</th><th class="num">Eaten</th></tr></thead>
     <tbody>
     {% for m in recent %}
-      <tr><td>{{ m.served_at|dshort }}, {{ m.served_at|hm }}</td><td>{{ m.label }}</td><td class="num">{{ m.served_g|round|int }} g</td>
+      <tr><td>{{ m.served_at|dshort }}, {{ m.served_at|hm }}</td><td>{{ m.label }}</td><td class="num">{% if m.source == 'glasses' %}<span class="muted">photo, % only</span>{% else %}{{ m.served_g|round|int }} g{% endif %}</td>
           <td class="num {{ 'lowtxt' if m.eaten_pct is not none and m.eaten_pct < r.low_pct }}">{{ m.eaten_pct|pct }}</td></tr>
     {% endfor %}
     </tbody>

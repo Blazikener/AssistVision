@@ -14,5 +14,5 @@
   <tbody>{% for d in s.daily %}<tr><td>{{ d.day|dshort }}</td><td class="num">{{ d.meals }}</td><td class="num">{{ d.served_g|round|int }} g</td><td class="num">{{ d.eaten_g|round|int }} g</td>
   <td class="num {{ 'lowtxt' if d.eaten_pct is not none and d.eaten_pct < r.low_pct }}">{{ d.eaten_pct|pct }}</td></tr>{% endfor %}</tbody>
 </table>
-<p class="muted small">Grams are food mass from the plate's load cell (served minus left). This report measures how much food was eaten, not nutrients or energy. Alert rule: {{ r.streak }} meals in a row under {{ r.low_pct|round|int }}% eaten (set per person by the clinician).</p>
+<p class="muted small">Grams come from weighed meals (served minus left). Meals from the camera glasses carry no weight, only the share eaten; they count toward the eaten % as a 100-unit serving, so their gram figures are not real masses. This report measures how much food was eaten, not nutrients or energy. Alert rule: {{ r.streak }} meals in a row under {{ r.low_pct|round|int }}% eaten (set per person by the clinician).</p>
 {% endblock %}
