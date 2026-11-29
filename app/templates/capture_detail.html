@@ -72,8 +72,8 @@ Stored in <code>{{ c.folder }}</code></p>
 </section>
 
 {% if meal %}
-<p>Meal recorded for <a href="{{ url_for('dashboard', rid=meal.resident_id) }}">{{ meal.resident }}</a>
-  · {{ meal.served_at }} · {{ meal.served_g|round|int }} g served · {{ meal.eaten_pct|pct }} eaten.</p>
+<p class="capture-detail-meal">Meal recorded for <a href="{{ url_for('dashboard', rid=meal.resident_id) }}">{{ meal.resident }}</a>
+  · {{ meal.served_at|dshort }}, {{ meal.served_at|hm }} · {{ meal.served_g|round|int }} g served · {{ meal.eaten_pct|pct }} eaten.</p>
 {% elif m.served %}
 {% set analysis = m.analysis %}
 {% set guessed_items = analysis['items']|map(attribute='name')|map('capitalize')|join(', ') if analysis and analysis['items'] else analysis.foods|map(attribute='name')|map('capitalize')|join(', ') if analysis and analysis.foods else m.label %}

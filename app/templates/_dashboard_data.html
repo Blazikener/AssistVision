@@ -6,7 +6,7 @@
   <div><div class="big">{{ t.carbs_g if t.carbs_g is not none else '–' }} g</div><div class="muted">carbs</div></div>
   <div><div class="big">{{ t.fat_g if t.fat_g is not none else '–' }} g</div><div class="muted">fat</div></div>
   <div><div class="big">{{ t.grams|round|int }} g</div><div class="muted">served</div></div>
-  {% if t.eaten_pct is not none %}<div><div class="big">{{ t.eaten_pct|pct }}</div><div class="muted">eaten with leftovers photos</div></div>{% endif %}
+  {% if t.eaten_pct is not none %}<div><div class="big">{{ t.eaten_pct|pct }}</div><div class="muted">eaten</div></div>{% endif %}
 </div>
 <h2>Entries · {{ day_data.day|dlong }}</h2>
 {% if day_data.meals %}
@@ -16,8 +16,7 @@
       <div class="row">
         {% if m.capture_thumb %}<img class="capture-thumb" src="{{ m.capture_thumb }}" alt="Served meal">{% endif %}
         <div><h3>{{ m.served_at|hm }} · {{ m.label or 'Meal' }}</h3>
-          <p class="muted">{{ m.served_at[:16] }}{% if m.capture_id %} · <a href="{{ url_for('capture_detail', meal_id=m.capture_id) }}">Open capture details</a>{% endif %}</p>
-        </div>
+                  </div>
       </div>
       {% if m.capture_id %}<a class="btn ghost" href="{{ url_for('capture_detail', meal_id=m.capture_id) }}">Open entry</a>{% endif %}
     </div>

@@ -98,23 +98,30 @@
       card.append(pills);
     }
     if (analysis && analysis.items && analysis.items.length) {
-      const table = element("table", null, "table");
-      table.innerHTML = "<thead><tr><th>Food</th><th>Grams</th><th>kcal</th><th>Protein</th><th>Carbs</th><th>Fat</th><th>Quantity</th></tr></thead>";
+      const table = element("table", null, "list");
+      table.innerHTML = "<thead><tr><th>Food</th><th class=num>Grams</th><th class=num>kcal</th><th class=num>Protein</th>" +
+        "<th class=num>Carbs</th><th class=num>Fat</th><th>Quantity</th></tr></thead>";
       const body = element("tbody");
       analysis.items.forEach(item => {
         const row = element("tr");
         const quantity = item.quantity === "mat" ? "measured (mat)" :
           item.quantity === "plate" ? "estimated (plate)" : "typical serving";
-        [item.name, item.grams, item.kcal, item.protein_g, item.carbs_g, item.fat_g, quantity]
-          .forEach(value => row.append(element("td", value == null ? "—" : String(value))));
+        row.append(element("td", item.name));
+        [[item.grams, " g"], [item.kcal, ""], [item.protein_g, " g"], [item.carbs_g, " g"], [item.fat_g, " g"]]
+          .forEach(([value, unit]) => row.append(element("td", value == null ? "—" : value + unit, "num")));
+        const tag = element("td"); tag.append(element("span", quantity, "badge")); row.append(tag);
         body.append(row);
       });
+      const totalRow = element("tr", null, "muted");
+      totalRow.append(element("td", "Total"));
+      [[analysis.grams, " g"], [analysis.kcal, ""], [analysis.protein_g, " g"], [analysis.carbs_g, " g"], [analysis.fat_g, " g"]]
+        .forEach(([value, unit]) => totalRow.append(element("td", value == null ? "—" : value + unit, "num")));
+      totalRow.append(element("td"));
+      body.append(totalRow);
       table.append(body);
-      card.append(table);
-      const total = analysis;
-      card.append(element("p", `Total: ${total.grams ?? "—"} g · ${total.kcal ?? "—"} kcal · ` +
-        `${total.protein_g ?? "—"} g protein · ${total.carbs_g ?? "—"} g carbs · ${total.fat_g ?? "—"} g fat`,
-        "badge"));
+      const scroll = element("div", null, "scroll");
+      scroll.append(table);
+      card.append(scroll);
     }
     if (analysis && analysis.method) {
       card.append(element("p", analysis.method === "mat" ? "Quantity measured with the marker mat." :
@@ -141,7 +148,10 @@
         if (capture) {
           renderResult(capture);
           await refreshCaptures();
-          if (capture.analysis && ["done", "error", "unavailable"].includes(capture.analysis.status)) return;
+          if (capture.analysis && ["done", "error", "unavailable"].includes(capture.analysis.status)) {
+            $("burstMsg").textContent = capture.analysis.status === "done" ? "Saved to the dashboard." : "Analysis finished with a problem; see below.";
+            return;
+          }
         }
       } catch (_) {}
       await sleep(2000);

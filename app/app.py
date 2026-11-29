@@ -523,7 +523,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         all_items = [item for meal in day_meals for item in meal["items"]]
         served = sum(meal["served_g"] for meal in day_meals)
         eaten = sum(meal["served_g"] - meal["left_g"] for meal in day_meals)
-        has_leftovers = any(captures.get(meal["capture_id"], {}).get("cleared") for meal in day_meals)
+        has_leftovers = any(meal["left_g"] > 0 or captures.get(meal["capture_id"], {}).get("cleared") for meal in day_meals)
         totals_day = {"entries": len(day_meals), "grams": sum(meal["served_g"] for meal in day_meals),
                       "kcal": totals(all_items, "kcal"), "protein_g": totals(all_items, "protein_g"),
                       "carbs_g": totals(all_items, "carbs_g"), "fat_g": totals(all_items, "fat_g"),
@@ -537,7 +537,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             total_served = sum(meal["served_g"] for meal in entries)
             total_eaten = sum(meal["served_g"] - meal["left_g"] for meal in entries)
             item_rows = [item for meal in entries for item in meal["items"]]
-            day_has_leftovers = any(captures.get(meal["capture_id"], {}).get("cleared") for meal in entries)
+            day_has_leftovers = any(meal["left_g"] > 0 or captures.get(meal["capture_id"], {}).get("cleared") for meal in entries)
             week.append({"day": day.isoformat(), "entries": len(entries),
                          "kcal": totals(item_rows, "kcal"), "protein_g": totals(item_rows, "protein_g"),
                          "carbs_g": totals(item_rows, "carbs_g"), "fat_g": totals(item_rows, "fat_g"),

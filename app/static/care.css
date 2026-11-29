@@ -62,7 +62,8 @@ footer{max-width:1040px;margin:0 auto;padding:0 24px 32px;font-size:13px}
 .shot{display:flex;gap:10px;align-items:center}.shot img{width:72px;height:54px;object-fit:cover;border-radius:6px}
 .captures a{color:var(--accent)} code{font-size:12px;background:#f0f2f4;padding:1px 5px;border-radius:4px;word-break:break-all}
 .btn.danger{background:var(--warn)}
-.head a{color:var(--accent)}
+.head a:not(.btn){color:var(--accent)}
+.head a.btn:not(.ghost){color:#fff}
 .nav a.on{text-decoration:underline;text-underline-offset:6px}
 .live{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);white-space:nowrap;margin-top:14px}
 .pulse{width:8px;height:8px;border-radius:50%;background:var(--accent);animation:pulse 2s infinite}
@@ -90,3 +91,4 @@ footer{max-width:1040px;margin:0 auto;padding:0 24px 32px;font-size:13px}
 .form label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--muted)}
 .form textarea,.form select{font:inherit;color:var(--ink);padding:9px 12px;border:1px solid #dde1e5;border-radius:10px;background:#fff;min-height:44px}
 .form textarea{resize:vertical}
+.capture-detail-meal a,.panel p a{color:var(--accent)}
