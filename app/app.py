@@ -852,9 +852,11 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             item["eaten_pct"] = round(eaten_by_name.get(row["name"].casefold(), eaten_pct), 1)
             items.append({key: item[key] for key in
                           ("name", "grams", "kcal", "protein_g", "carbs_g", "fat_g", "quantity", "eaten_pct")})
-        if meal["served_g"] > 0 and all(item["grams"] is not None for item in items):
-            left_g = sum(float(item["grams"]) * (1 - item["eaten_pct"] / 100) for item in items)
-            eaten_pct = 100 * (1 - left_g / meal["served_g"])
+        if all(item["grams"] is not None for item in items):
+            total_grams = sum(float(item["grams"]) for item in items)
+            if total_grams > 0:
+                eaten_pct = sum(float(item["grams"]) * item["eaten_pct"] for item in items) / total_grams
+            left_g = meal["served_g"] * (1 - eaten_pct / 100)
         else:
             left_g = meal["served_g"] * (1 - eaten_pct / 100)
         db().execute("UPDATE meals SET left_g = ? WHERE id = ?",

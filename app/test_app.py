@@ -517,14 +517,14 @@ def test_leftovers_uses_grams_weighted_intake():
     assert ok
     jpeg = encoded.tobytes()
 
-    def burst(phase):
+    def burst(meal_id, phase):
         return c.post("/capture/upload", content_type="multipart/form-data", data={
-            "meal_id": "weighted-left", "phase": phase, "resident_id": "1",
+            "meal_id": meal_id, "phase": phase, "resident_id": "1",
             "frames": [(BytesIO(jpeg), f"{phase}-{index}.jpg") for index in range(3)]})
 
     try:
-        assert burst("served").status_code == 201
-        assert burst("cleared").status_code == 201
+        assert burst("weighted-left", "served").status_code == 201
+        assert burst("weighted-left", "cleared").status_code == 201
         expected_grams = {
             name: nutrition(foods[name], 10 * foods[name]["g_per_cm2"])["grams"] for name in ("rice", "dal")}
         expected_served = sum(expected_grams.values())
@@ -536,6 +536,29 @@ def test_leftovers_uses_grams_weighted_intake():
             assert meal["served_g"] == expected_served
             assert meal["left_g"] == expected_left
             assert abs(analysis["eaten_pct"] - expected_eaten_pct) < 1e-9
+
+        assert burst("scale-left", "served").status_code == 201
+        with app.app_context():
+            scale_meal = app.db().execute(
+                "SELECT id FROM meals WHERE capture_id = 'scale-left'").fetchone()
+            app.db().execute("UPDATE meals SET served_g = 300, source = 'scale' WHERE id = ?",
+                             (scale_meal["id"],))
+            app.db().execute("UPDATE meal_items SET grams = CASE lower(name) "
+                             "WHEN 'rice' THEN 400 WHEN 'dal' THEN 125 END WHERE meal_id = ?",
+                             (scale_meal["id"],))
+            app.db().commit()
+        assert burst("scale-left", "cleared").status_code == 201
+        with app.app_context():
+            scale_meal = app.db().execute(
+                "SELECT id, served_g, left_g FROM meals WHERE capture_id = 'scale-left'").fetchone()
+            scale_items = app.db().execute(
+                "SELECT grams, eaten_pct FROM meal_items WHERE meal_id = ? ORDER BY id",
+                (scale_meal["id"],)).fetchall()
+            weighted_pct = sum(item["grams"] * item["eaten_pct"] for item in scale_items) / sum(
+                item["grams"] for item in scale_items)
+            assert scale_meal["served_g"] == 300
+            assert 0 <= scale_meal["left_g"] <= 300
+            assert abs(scale_meal["left_g"] - 300 * (1 - weighted_pct / 100)) < 1e-9
     finally:
         (food_id.available, food_id.identify, food_id.classify_regions,
          plate_items.items_on_plate, plate_items.items_eaten, plate_items.view) = originals
