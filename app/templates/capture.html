@@ -1,0 +1,156 @@
+{% extends "base.html" %}
+{% block title %}Capture · AssistVision Care{% endblock %}
+{% block body %}
+<a class="back" href="{{ url_for('home') }}">← All people</a>
+<h1>Capture a plate</h1>
+<p class="lead">Aim at the plate, then take one burst when the meal is served and one when it is cleared. Turn the head (or move the camera) slowly across the plate while the burst runs.</p>
+<div class="tabs">
+  <button class="tab on" data-src="glasses">Camera glasses</button>
+  <button class="tab" data-src="webcam">This computer's camera</button>
+</div>
+<div class="grid2">
+  <section>
+    <div class="feed">
+      <img id="glassesFeed" alt="Live view from the camera glasses">
+      <video id="webcamFeed" class="hidden" autoplay playsinline muted></video>
+      <div id="feedMsg" class="feedmsg">Connecting…</div>
+    </div>
+    <div id="thumbs" class="thumbs"></div>
+  </section>
+  <section class="panel">
+    <div id="glassesSettings">
+      <label>Glasses address (IP shown on the serial monitor, or hostname)
+        <input id="glassesHost" value="{{ glasses }}" placeholder="192.168.1.42"></label>
+      <button class="btn ghost" id="saveHost" type="button">Connect</button>
+      <p class="muted small" id="glassesInfo"></p>
+    </div>
+    <div id="webcamSettings" class="hidden">
+      <label>Camera <select id="webcamSelect"></select></label>
+    </div>
+    <label>Meal id <input id="mealId"></label>
+    <div class="phase">
+      <label><input type="radio" name="phase" value="served" checked> Served</label>
+      <label><input type="radio" name="phase" value="cleared"> Cleared</label>
+    </div>
+    <button class="btn" id="burstBtn" type="button">Take burst ({{ burst_frames }} frames)</button>
+    <p class="muted small" id="burstMsg"></p>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const FRAMES = {{ burst_frames }}, GAP_MS = {{ burst_gap_ms }};
+  const $ = id => document.getElementById(id);
+  const img = $("glassesFeed"), video = $("webcamFeed"), msg = $("feedMsg");
+  let src = "glasses", stream = null, polling = false, busy = false;
+
+  const say = (text, err) => { msg.textContent = text || ""; msg.classList.toggle("err", !!err); };
+  const d = new Date(), hour = d.getHours(), pad = n => String(n).padStart(2, "0");
+  $("mealId").value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-` +
+    (hour < 11 ? "breakfast" : hour < 16 ? "lunch" : "dinner");
+
+  // Glasses: poll one JPEG at a time through the app (/capture/glasses/frame).
+  function nextGlassesFrame() {
+    if (src !== "glasses") { polling = false; return; }
+    polling = true;
+    img.src = "{{ url_for('glasses_frame') }}?t=" + Date.now();
+  }
+  img.onload = () => { say(""); setTimeout(nextGlassesFrame, busy ? 1000 : 150); };
+  img.onerror = () => {
+    say("Glasses not reachable at " + $("glassesHost").value + ". Check they are powered, on the same Wi-Fi, and the address is right. Retrying…", true);
+    setTimeout(nextGlassesFrame, 2000);
+  };
+  async function glassesStatus() {
+    try {
+      const r = await fetch("{{ url_for('glasses_status') }}"), j = await r.json();
+      $("glassesInfo").textContent = j.ok
+        ? `Connected: ${j.firmware}, sensor ${j.sensor || "?"}, ${j.framesize} q${j.jpeg_quality}, Wi-Fi ${j.rssi ?? "?"} dBm`
+        : "Not connected: " + j.error;
+    } catch (e) { $("glassesInfo").textContent = "Not connected: " + e; }
+  }
+  $("saveHost").onclick = async () => {
+    const r = await fetch("{{ url_for('capture_settings') }}", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({glasses: $("glassesHost").value})});
+    if (!r.ok) { $("glassesInfo").textContent = (await r.json()).error; return; }
+    say("Connecting…"); glassesStatus(); if (!polling) nextGlassesFrame();
+  };
+
+  // Webcam: getUserMedia (works on http://localhost or HTTPS only).
+  async function startWebcam(deviceId) {
+    stopWebcam();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      say("This browser blocks the camera on this address. Open the app at http://localhost:5000 (or over HTTPS).", true); return;
+    }
+    say("Asking for camera permission…");
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {
+        deviceId: deviceId ? {exact: deviceId} : undefined, width: {ideal: 1920}, height: {ideal: 1080}}});
+      video.srcObject = stream; await video.play(); say("");
+      const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+      const active = stream.getVideoTracks()[0].getSettings().deviceId;
+      $("webcamSelect").innerHTML = cams.map((d, i) =>
+        `<option value="${d.deviceId}" ${d.deviceId === active ? "selected" : ""}>${d.label || "Camera " + (i + 1)}</option>`).join("");
+    } catch (e) {
+      const why = {NotAllowedError: "Camera permission was denied. Allow it in the browser's address bar and reload.",
+                   NotFoundError: "No camera found. Plug one in, or use the camera glasses tab.",
+                   NotReadableError: "The camera is in use by another app (Zoom, Teams, OBS…). Close it and reload."}[e.name];
+      say(why || "Could not start the camera: " + e.message, true);
+    }
+  }
+  function stopWebcam() { if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
+  $("webcamSelect").onchange = e => startWebcam(e.target.value);
+
+  function setSource(s) {
+    src = s;
+    document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t.dataset.src === s));
+    img.classList.toggle("hidden", s !== "glasses"); $("glassesSettings").classList.toggle("hidden", s !== "glasses");
+    video.classList.toggle("hidden", s !== "webcam"); $("webcamSettings").classList.toggle("hidden", s !== "webcam");
+    if (s === "webcam") startWebcam(); else { stopWebcam(); say("Connecting…"); glassesStatus(); if (!polling) nextGlassesFrame(); }
+  }
+  document.querySelectorAll(".tab").forEach(t => t.onclick = () => setSource(t.dataset.src));
+
+  const grab = () => new Promise(res => {
+    const c = document.createElement("canvas");
+    c.width = video.videoWidth; c.height = video.videoHeight;
+    c.getContext("2d").drawImage(video, 0, 0);
+    c.toBlob(res, "image/jpeg", 0.95);
+  });
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  $("burstBtn").onclick = async () => {
+    const phase = document.querySelector("input[name=phase]:checked").value, meal_id = $("mealId").value.trim();
+    const out = $("burstMsg"), btn = $("burstBtn");
+    btn.disabled = busy = true; $("thumbs").innerHTML = "";
+    try {
+      let r;
+      if (src === "glasses") {
+        out.textContent = "Burst running on the glasses: turn slowly across the plate…";
+        r = await fetch("{{ url_for('glasses_burst') }}", {method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({meal_id, phase})});
+      } else {
+        if (!stream || !video.videoWidth) throw new Error("camera is not running");
+        const fd = new FormData();
+        fd.append("meal_id", meal_id); fd.append("phase", phase); fd.append("framesize", video.videoWidth + "x" + video.videoHeight);
+        for (let i = 0; i < FRAMES; i++) {
+          out.textContent = `Frame ${i + 1}/${FRAMES}: move slowly across the plate…`;
+          fd.append("frames", await grab(), `frame_${String(i).padStart(2, "0")}.jpg`);
+          await sleep(GAP_MS);
+        }
+        out.textContent = "Saving…";
+        r = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: fd});
+      }
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error);
+      out.textContent = `Saved ${j.meta.frames} frames to data/meals/${meal_id}/${phase}/` +
+        (phase === "served" ? ". Take the cleared burst after the meal." : ".");
+      $("thumbs").innerHTML = j.frames.map(u => `<img src="${u}" alt="">`).join("");
+      if (phase === "served") document.querySelector("input[value=cleared]").checked = true;
+    } catch (e) { out.textContent = "Burst failed: " + e.message; }
+    btn.disabled = busy = false;
+  };
+
+  setSource("glasses");
+})();
+</script>
+{% endblock %}
