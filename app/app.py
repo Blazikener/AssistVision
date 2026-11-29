@@ -6,6 +6,10 @@ weekly report. The rig posts each cleared plate to /api/meals.
 
     python app/app.py --seed      # demo data (fictional residents), then serve on :5000
     python app/app.py             # serve existing data
+    python app/app.py --glasses 192.168.1.42   # camera glasses address for the Capture page
+
+The Capture page (/capture) shows a live feed from the camera glasses or from
+this computer's webcam and saves served/cleared bursts to data/meals/<id>/<phase>/.
 
 Prototype: notifications are recorded in the app, not sent (no SMS/email
 provider is configured).
@@ -15,13 +19,16 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import re
 import sqlite3
+import urllib.error
 import sys
 from datetime import date, datetime, timedelta
 
-from flask import Flask, abort, g, jsonify, redirect, render_template, request, url_for
+from flask import Flask, Response, abort, g, jsonify, make_response, redirect, render_template, request, send_from_directory, url_for
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+import glasses_client
 from intake import (
     photo_intake,
     PROTEIN_G_PER_KG,
@@ -50,11 +57,18 @@ CREATE TABLE IF NOT EXISTS meal_items (id INTEGER PRIMARY KEY, meal_id INTEGER N
   protein_g REAL NOT NULL, eaten_pct REAL NOT NULL);
 """
 
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+MEAL_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+GLASSES_ERRORS = (OSError, urllib.error.URLError, ValueError, KeyError, glasses_client.GlassesError)
 
-def create_app(db_path: str | None = None, today: date | None = None) -> Flask:
+
+def create_app(db_path: str | None = None, today: date | None = None, meals_root: str | None = None,
+               glasses: str | None = None) -> Flask:
     app = Flask(__name__)
     app.config["DB"] = db_path or os.environ.get("CARE_DB", os.path.join(os.path.dirname(__file__), "care.db"))
     app.config["TODAY"] = today
+    app.config["MEALS"] = meals_root or os.environ.get("MEALS_ROOT", os.path.join(ROOT, "data", "meals"))
+    app.config["GLASSES"] = glasses or os.environ.get("GLASSES_HOST", "assistvision-glasses.local")
 
     def db():
         if "db" not in g:
@@ -212,6 +226,85 @@ def create_app(db_path: str | None = None, today: date | None = None) -> Flask:
     def api_summary(rid):
         return jsonify(summary(resident(rid)))
 
+    def glasses_base():
+        h = app.config["GLASSES"].strip().rstrip("/")
+        return h if h.startswith(("http://", "https://")) else f"http://{h}"
+
+    def frame_urls(meal_id, phase):
+        d = os.path.join(app.config["MEALS"], meal_id, phase)
+        names = sorted(n for n in os.listdir(d) if n.endswith(".jpg")) if os.path.isdir(d) else []
+        return [url_for("meal_frame", meal_id=meal_id, phase=phase, name=n) for n in names]
+
+    def burst_target():
+        f = request.form if request.form else (request.get_json(silent=True) or {})
+        meal_id, phase = str(f.get("meal_id", "")).strip(), f.get("phase")
+        if not MEAL_ID.match(meal_id):
+            abort(make_response(jsonify(error="meal id: letters, digits, - and _ only (e.g. 2026-10-14-lunch)"), 400))
+        if phase not in glasses_client.PHASES:
+            abort(make_response(jsonify(error=f"phase must be one of {glasses_client.PHASES}"), 400))
+        return meal_id, phase
+
+    @app.get("/capture")
+    def capture():
+        return render_template("capture.html", today=now(), glasses=app.config["GLASSES"],
+                               burst_frames=13, burst_gap_ms=350)
+
+    @app.post("/capture/settings")
+    def capture_settings():
+        host = (request.get_json(silent=True) or request.form).get("glasses", "").strip()
+        if not host or any(c.isspace() for c in host):
+            return jsonify(error="enter the glasses IP address or hostname"), 400
+        app.config["GLASSES"] = host
+        return jsonify(glasses=host)
+
+    @app.get("/capture/glasses/status")
+    def glasses_status():
+        try:
+            return jsonify(ok=True, host=app.config["GLASSES"], **glasses_client.status(glasses_base(), timeout=3))
+        except GLASSES_ERRORS as e:
+            return jsonify(ok=False, host=app.config["GLASSES"], error=str(e)), 502
+
+    @app.get("/capture/glasses/frame")
+    def glasses_frame():
+        try:
+            jpg = glasses_client.preview(glasses_base(), timeout=5)
+        except GLASSES_ERRORS as e:
+            return jsonify(error=f"glasses not reachable at {app.config['GLASSES']}: {e}"), 502
+        return Response(jpg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.post("/capture/glasses/burst")
+    def glasses_burst():
+        meal_id, phase = burst_target()
+        try:
+            st, frames = glasses_client.take_burst(glasses_base())
+            meta = glasses_client.save_meal_phase(app.config["MEALS"], meal_id, phase, st, frames)
+        except GLASSES_ERRORS as e:
+            return jsonify(error=str(e)), 409 if isinstance(e, glasses_client.GlassesError) else 502
+        return jsonify(meta=meta, frames=frame_urls(meal_id, phase)), 201
+
+    @app.post("/capture/upload")
+    def capture_upload():
+        """Burst taken in the browser (webcam): JPEG files in the `frames` field."""
+        meal_id, phase = burst_target()
+        frames = [f.read() for f in request.files.getlist("frames")]
+        if not frames:
+            return jsonify(error="no frames received"), 400
+        if any(not f.startswith(b"\xff\xd8") for f in frames):
+            return jsonify(error="frames must be JPEG"), 400
+        st = {"burst_id": 0, "frames": len(frames), "burst_frames": len(frames), "firmware": "browser-webcam",
+              "framesize": request.form.get("framesize")}
+        try:
+            meta = glasses_client.save_meal_phase(app.config["MEALS"], meal_id, phase, st, frames)
+        except glasses_client.GlassesError as e:
+            return jsonify(error=str(e)), 409
+        return jsonify(meta=meta, frames=frame_urls(meal_id, phase)), 201
+
+    @app.get("/capture/meals/<meal_id>/<phase>/<name>")
+    def meal_frame(meal_id, phase, name):
+        if not MEAL_ID.match(meal_id) or phase not in glasses_client.PHASES:
+            abort(404)
+        return send_from_directory(os.path.join(app.config["MEALS"], meal_id, phase), name)
+
     @app.template_filter("pct")
     def pct(v):
         return "–" if v is None else f"{v:.0f}%"
@@ -286,8 +379,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", action="store_true")
     ap.add_argument("--port", type=int, default=5000)
+    ap.add_argument("--glasses", help="camera glasses IP/hostname (default: assistvision-glasses.local)")
     a = ap.parse_args()
-    application = create_app()
+    application = create_app(glasses=a.glasses)
     if a.seed:
         seed(application, date.today())
     application.run(host="0.0.0.0", port=a.port)

@@ -31,7 +31,10 @@ class Fake:
             def do_GET(self):
                 if self.path == "/status":
                     self._send(json.dumps({"firmware": "glasses-1.0", "burst_id": fake.burst_id, "frames": fake.count,
-                                           "burst_frames": 8, "framesize": "UXGA", "jpeg_quality": 10}).encode())
+                                           "burst_frames": 8, "framesize": "UXGA", "jpeg_quality": 10,
+                                           "sensor": "OV3660"}).encode())
+                elif self.path.startswith("/capture"):
+                    self._send(JPEG, "image/jpeg")
                 elif self.path.startswith("/frame"):
                     self._send(b"notjpeg" if fake.bad else JPEG, "image/jpeg")
 
@@ -73,6 +76,12 @@ def test_cleared_before_served_and_duplicate():
         gc.save_meal_phase(root, "m2", "served", st, frames)
         expect_error(gc.save_meal_phase, root, "m2", "served", st, frames)
         expect_error(gc.save_meal_phase, root, "m2", "lunch", st, frames)
+
+
+def test_preview():
+    srv, base = serve(Fake())
+    assert gc.preview(base) == JPEG
+    srv.shutdown()
 
 
 def test_failed_and_corrupt_bursts():

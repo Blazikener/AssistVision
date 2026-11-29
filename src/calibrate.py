@@ -20,6 +20,7 @@ explain that mapping, by minimising reprojection error.
 Usage
 -----
   python src/calibrate.py capture --out captures/laptop
+  python src/calibrate.py capture --out captures/glasses --url http://192.168.1.42   # camera glasses
   python src/calibrate.py solve   --images captures/laptop --squares 25.0 --preview
 
 Board convention: --board is the number of INNER corners, not squares.
@@ -31,6 +32,8 @@ import argparse
 import glob
 import json
 import os
+import sys
+import urllib.request
 
 import cv2
 import numpy as np
@@ -47,29 +50,78 @@ def parse_board(text):
     return cols, rows
 
 
+def open_camera(index):
+    """Open a local camera with the platform's native backend, falling back to
+    OpenCV's default. Returns None if no backend delivers a frame."""
+    native = {"win32": cv2.CAP_DSHOW, "darwin": cv2.CAP_AVFOUNDATION}.get(sys.platform, cv2.CAP_V4L2)
+    for api in (native, cv2.CAP_MSMF if sys.platform == "win32" else None, cv2.CAP_ANY):
+        if api is None:
+            continue
+        cam = cv2.VideoCapture(index, api)
+        if cam.isOpened() and cam.read()[0]:
+            return cam
+        cam.release()
+    return None
+
+
+class GlassesCamera:
+    """cv2.VideoCapture-like reader for the camera glasses' /capture JPEG endpoint."""
+
+    def __init__(self, url):
+        self.url = url.rstrip("/")
+        if not self.url.startswith(("http://", "https://")):
+            self.url = "http://" + self.url
+        self.size = (0, 0)
+
+    def read(self):
+        try:
+            with urllib.request.urlopen(self.url + "/capture", timeout=10) as r:
+                frame = cv2.imdecode(np.frombuffer(r.read(), np.uint8), cv2.IMREAD_COLOR)
+        except OSError as e:
+            print(f"  glasses: {e}")
+            return False, None
+        if frame is not None:
+            self.size = (frame.shape[1], frame.shape[0])
+        return frame is not None, frame
+
+    def release(self):
+        pass
+
+
 def capture(args):
     """Interactively grab chessboard views from a live camera."""
     os.makedirs(args.out, exist_ok=True)
     board = parse_board(args.board)
 
-    cam = cv2.VideoCapture(args.device, cv2.CAP_DSHOW)
-    if not cam.isOpened():
-        raise SystemExit(f"Could not open camera index {args.device}")
-
-    # Ask for a specific resolution. Calibration is only valid for the
-    # resolution you calibrated at, so pin it down now and reuse it later.
-    cam.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-    cam.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-    actual = (int(cam.get(cv2.CAP_PROP_FRAME_WIDTH)),
-              int(cam.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+    if args.url:
+        cam = GlassesCamera(args.url)
+        if not cam.read()[0]:
+            raise SystemExit(f"No frame from {cam.url}/capture. Are the glasses on and on the same Wi-Fi?")
+        actual = cam.size
+    else:
+        cam = open_camera(args.device)
+        if cam is None:
+            raise SystemExit(f"Could not open camera index {args.device}. Try --device 1, close other apps "
+                             "using the camera, and on macOS allow camera access for your terminal.")
+        # Ask for a specific resolution. Calibration is only valid for the
+        # resolution you calibrated at, so pin it down now and reuse it later.
+        cam.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+        cam.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+        actual = (int(cam.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                  int(cam.get(cv2.CAP_PROP_FRAME_HEIGHT)))
     print(f"Capturing at {actual[0]}x{actual[1]} -> {args.out}")
     print("SPACE saves a frame (only when the board is found), Q quits.")
 
-    saved = 0
+    saved, misses = 0, 0
     while True:
         ok, frame = cam.read()
         if not ok:
-            break
+            misses += 1
+            if misses >= 10:
+                print("Camera stopped delivering frames.")
+                break
+            continue
+        misses = 0
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         found, corners = cv2.findChessboardCorners(
@@ -222,7 +274,8 @@ def main():
 
     c = sub.add_parser("capture", help="grab chessboard frames from a live camera")
     c.add_argument("--out", default="captures/laptop")
-    c.add_argument("--device", type=int, default=0)
+    c.add_argument("--device", type=int, default=0, help="local camera index (0 = built-in webcam)")
+    c.add_argument("--url", help="camera glasses address instead of a local camera, e.g. http://192.168.1.42")
     c.add_argument("--board", default="9x6", help="INNER corners, e.g. 9x6")
     c.add_argument("--width", type=int, default=1280)
     c.add_argument("--height", type=int, default=720)

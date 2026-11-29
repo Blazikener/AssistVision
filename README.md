@@ -91,8 +91,16 @@ and the doctor a meal log, a two-week trend, a low-intake alert (k low meals in 
 threshold set per person) and a printable weekly report.
 
     python app/app.py --seed      # fictional demo residents on http://localhost:5000
+    python app/app.py --seed --glasses 192.168.1.42   # glasses IP from the serial monitor
     python src/rig_client.py meal --phase served  --id lunch_01
     python src/rig_client.py meal --phase cleared --id lunch_01 --app http://localhost:5000
+
+**Live camera feed:** open http://localhost:5000/capture (the "Capture" link at the top).
+It shows the camera glasses' live view (pulled from the glasses' `/capture` endpoint
+through the app) or, on the second tab, this computer's webcam, and saves each
+13-frame served/cleared burst to `data/meals/<meal id>/<phase>/`. The webcam only works
+when the page is opened as `http://localhost:5000` (or over HTTPS); browsers block
+cameras on plain-HTTP LAN addresses. The glasses address can also be changed on the page.
 
 Prototype only: alerts are recorded, not sent; no clinical or user study has been run.
 E5 (`experiments/synth/run_suite.py --exp meal`, `analyze_meal.py`) measures eaten volume
@@ -100,7 +108,7 @@ on 12 synthetic partly eaten plates.
 
 ## Camera glasses (current capture design)
 
-A Seeed XIAO ESP32S3 Sense (built-in OV2640) and a single-cell LiPo in two clip-on
+A Seeed XIAO ESP32S3 Sense (built-in OV2640, or OV3660 on newer stock; the firmware handles both) and a single-cell LiPo in two clip-on
 printed pods on an ordinary spectacle frame (`hardware/glasses/`: CAD, STL/STEP,
 renders, build guide PDF; firmware in `hardware/firmware/assistvision_glasses/`).
 The carer presses the button at serving and at clearing; each press stores a

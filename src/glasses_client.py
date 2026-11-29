@@ -1,4 +1,4 @@
-"""Host client for the AssistVision camera glasses (firmware glasses-1.0).
+"""Host client for the AssistVision camera glasses (firmware glasses-1.x).
 
     python src/glasses_client.py --host assistvision-glasses.local status
     python src/glasses_client.py --host ... meal --id 2026-10-14-lunch --phase served
@@ -28,8 +28,16 @@ def _get(base, path, timeout=10.0, method="GET"):
         return r.read()
 
 
-def status(base):
-    return json.loads(_get(base, "/status"))
+def status(base, timeout=10.0):
+    return json.loads(_get(base, "/status", timeout=timeout))
+
+
+def preview(base, timeout=10.0):
+    """One fresh JPEG from /capture (live preview / aiming)."""
+    jpg = _get(base, "/capture", timeout=timeout)
+    if not jpg.startswith(b"\xff\xd8"):
+        raise GlassesError("/capture did not return a JPEG")
+    return jpg
 
 
 def wait_burst(base, after_id, timeout_s=30.0, poll_s=0.3):
@@ -71,7 +79,7 @@ def save_meal_phase(root, meal_id, phase, st, frames):
             fh.write(f)
     meta = {"meal_id": meal_id, "phase": phase, "time_utc": datetime.now(timezone.utc).isoformat(),
             "frames": len(frames), "expected": st.get("burst_frames"), "burst_id": st["burst_id"],
-            "framesize": st.get("framesize"), "quality": st.get("jpeg_quality"), "fw": st.get("firmware")}
+            "framesize": st.get("framesize"), "sensor": st.get("sensor"), "quality": st.get("jpeg_quality"), "fw": st.get("firmware")}
     with open(os.path.join(d, "meta.json"), "w") as fh:
         json.dump(meta, fh, indent=1)
     return meta

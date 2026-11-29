@@ -25,7 +25,7 @@
 #include "secrets.example.h"
 #endif
 
-#define FW_VERSION "glasses-1.0"
+#define FW_VERSION "glasses-1.1"
 
 WebServer server(80);
 
@@ -80,7 +80,27 @@ bool cameraInit() {
   c.fb_count = 2;
   c.fb_location = CAMERA_FB_IN_PSRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;
-  return esp_camera_init(&c) == ESP_OK;
+  if (esp_camera_init(&c) != ESP_OK) return false;
+  // Newer XIAO Sense boards ship with an OV3660; its default image is upside
+  // down and over-saturated (same fix as Espressif's CameraWebServer example).
+  sensor_t *s = esp_camera_sensor_get();
+  if (s->id.PID == OV3660_PID) {
+    s->set_vflip(s, 1);
+    s->set_brightness(s, 1);
+    s->set_saturation(s, -2);
+  }
+  return true;
+}
+
+static const char *sensorName() {
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s) return "none";
+  switch (s->id.PID) {
+    case OV2640_PID: return "OV2640";
+    case OV3660_PID: return "OV3660";
+    case OV5640_PID: return "OV5640";
+    default: return "other";
+  }
 }
 
 camera_fb_t *freshFrame() {
@@ -131,6 +151,7 @@ void sendJson(int code, const String &body) {
 void handleStatus() {
   String j = "{";
   j += "\"firmware\":\"" FW_VERSION "\",";
+  j += "\"sensor\":\"" + String(sensorName()) + "\",";
   j += "\"framesize\":\"" + String(framesizeName(g_framesize)) + "\",";
   j += "\"jpeg_quality\":" + String(g_quality) + ",";
   j += "\"burst_id\":" + String(g_burst_id) + ",";
@@ -145,9 +166,11 @@ void handleStatus() {
 }
 
 void handleCapture() {
-  camera_fb_t *fb = freshFrame();
+  camera_fb_t *fb = esp_camera_sensor_get() ? freshFrame() : nullptr;
   if (!fb) { sendJson(503, "{\"error\":\"capture failed\"}"); return; }
   server.sendHeader("X-Frame-Size", String(fb->width) + "x" + String(fb->height));
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Cache-Control", "no-store");
   server.send_P(200, "image/jpeg", (const char *)fb->buf, fb->len);
   esp_camera_fb_return(fb);
 }
@@ -167,6 +190,7 @@ void handleFrame() {
 
 void handleCamera() {
   sensor_t *s = esp_camera_sensor_get();
+  if (!s) { sendJson(503, "{\"error\":\"camera not initialised\"}"); return; }
   if (server.hasArg("framesize")) {
     framesize_t f;
     if (!parseFramesize(server.arg("framesize"), f)) { sendJson(400, "{\"error\":\"framesize\"}"); return; }
