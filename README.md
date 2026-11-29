@@ -113,6 +113,12 @@ with `src/glasses_client.py` are picked up automatically. The webcam only works
 when the page is opened as `http://localhost:5000` (or over HTTPS); browsers block
 cameras on plain-HTTP LAN addresses. The glasses address can also be changed on the page.
 
+**Automatic food identification:** the cached SigLIP model downloads about 800 MB
+on first use and runs offline afterwards. It works best with the printed marker mat;
+without it, the app estimates the plate outline. In a test of 32 single-dish photos,
+31 were correct top-1; thali and other multi-item photos are less reliable, and a
+carer can correct the result with **Undo record**.
+
 Prototype only: alerts are recorded, not sent; no clinical or user study has been run.
 E5 (`experiments/synth/run_suite.py --exp meal`, `analyze_meal.py`) measures eaten volume
 on 12 synthetic partly eaten plates.

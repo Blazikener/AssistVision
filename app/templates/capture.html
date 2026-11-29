@@ -49,6 +49,7 @@
   const $ = id => document.getElementById(id);
   const img = $("glassesFeed"), video = $("webcamFeed"), msg = $("feedMsg");
   let src = "glasses", stream = null, polling = false, busy = false;
+  let capturePoll = null;
 
   const say = (text, err) => { msg.textContent = text || ""; msg.classList.toggle("err", !!err); };
   const d = new Date(), hour = d.getHours(), pad = n => String(n).padStart(2, "0");
@@ -129,6 +130,17 @@
     c.toBlob(res, "image/jpeg", 0.95);
   });
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const refreshCaptures = async () => {
+    $("captures").innerHTML = await (await fetch("{{ url_for('capture_table') }}")).text();
+  };
+  function pollCaptureAnalysis() {
+    if (capturePoll) clearInterval(capturePoll);
+    const until = Date.now() + 60000;
+    capturePoll = setInterval(async () => {
+      await refreshCaptures();
+      if (Date.now() >= until) { clearInterval(capturePoll); capturePoll = null; }
+    }, 3000);
+  }
 
   $("burstBtn").onclick = async () => {
     const phase = document.querySelector("input[name=phase]:checked").value, meal_id = $("mealId").value.trim();
@@ -159,7 +171,8 @@
         (phase === "served" ? ". Take the cleared burst after the meal." : ".");
       $("thumbs").innerHTML = j.frames.map(u => `<img src="${u}" alt="">`).join("");
       if (phase === "served") document.querySelector("input[value=cleared]").checked = true;
-      $("captures").innerHTML = await (await fetch("{{ url_for('capture_table') }}")).text();
+      await refreshCaptures();
+      pollCaptureAnalysis();
     } catch (e) { out.textContent = "Burst failed: " + e.message; }
     btn.disabled = busy = false;
   };

@@ -1,0 +1,134 @@
+"""Food identification with the cached SigLIP image-text model."""
+from __future__ import annotations
+
+from threading import Lock
+
+import numpy as np
+from PIL import Image
+
+MODEL = "google/siglip-base-patch16-224"
+PROMPT = "a photo of {}, a type of food."
+THRESHOLD = 0.85
+MAX_ITEMS = 6
+
+class FoodIdUnavailable(RuntimeError):
+    pass
+
+_lock = Lock()
+_text_lock = Lock()
+_model = None
+_processor = None
+_text_cache = {}
+
+
+def available() -> bool:
+    try:
+        import torch  # noqa: F401
+        import transformers  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def _load():
+    global _model, _processor
+    if _model is None:
+        with _lock:
+            if _model is None:
+                from transformers import AutoModel, AutoProcessor
+                _processor = AutoProcessor.from_pretrained(MODEL)
+                _model = AutoModel.from_pretrained(MODEL)
+                _model.eval()
+    return _model, _processor
+
+
+def crops(img: Image.Image) -> list[Image.Image]:
+    image = img.convert("RGB")
+    width, height = image.size
+    result = [image]
+    for frac, step in ((0.5, 0.25), (0.33, 0.22)):
+        positions_x = [k * step for k in range(int((1 - frac + 1e-6) / step) + 1)]
+        positions_y = [k * step for k in range(int((1 - frac + 1e-6) / step) + 1)]
+        for y in positions_y:
+            for x in positions_x:
+                left, top = int(round(x * width)), int(round(y * height))
+                right, bottom = int(round((x + frac) * width)), int(round((y + frac) * height))
+                result.append(image.crop((left, top, min(width, right), min(height, bottom))))
+    return result
+
+
+def _pooled(features):
+    pooled = getattr(features, "pooler_output", features)
+    if pooled is None:
+        pooled = features.last_hidden_state[:, 0]
+    return pooled
+
+
+def _text_embeddings(names):
+    key = tuple(names)
+    model, processor = _load()
+    with _text_lock:
+        if key not in _text_cache:
+            text = processor(text=[PROMPT.format(name) for name in key], padding="max_length",
+                             truncation=True, return_tensors="pt")
+            import torch
+            with torch.no_grad():
+                features = _pooled(model.get_text_features(**text))
+                _text_cache[key] = torch.nn.functional.normalize(features, dim=-1)
+        return _text_cache[key]
+
+
+def scores(images: list[Image.Image], names) -> np.ndarray:
+    names = tuple(names)
+    if not images or not names:
+        return np.empty((len(images), len(names)), dtype=np.float32)
+    model, processor = _load()
+    import torch
+    inputs = processor(images=images, return_tensors="pt")
+    with torch.no_grad():
+        image_features = _pooled(model.get_image_features(**inputs))
+        image_features = torch.nn.functional.normalize(image_features, dim=-1)
+        text_features = _text_embeddings(names)
+        logits = image_features @ text_features.T
+        if getattr(model, "logit_scale", None) is not None:
+            logits = logits * model.logit_scale.exp()
+        if getattr(model, "logit_bias", None) is not None:
+            logits = logits + model.logit_bias
+        return torch.sigmoid(logits).cpu().numpy()
+
+
+def _image(img) -> Image.Image:
+    if isinstance(img, Image.Image):
+        return img.convert("RGB")
+    array = np.asarray(img)
+    if array.ndim == 2:
+        return Image.fromarray(array).convert("RGB")
+    return Image.fromarray(array[..., :3][:, :, ::-1].copy()).convert("RGB")
+
+
+def identify(img, names, threshold=THRESHOLD, max_items=MAX_ITEMS) -> list[dict]:
+    names = list(names)
+    if not names:
+        return []
+    image_scores = scores(crops(_image(img)), names)
+    best = image_scores.max(axis=0)
+    whole_top = int(image_scores[0].argmax())
+    candidates = {i for i, score in enumerate(best) if score >= threshold}
+    candidates.add(whole_top)
+    ranked = sorted(candidates, key=lambda i: (-float(best[i]), i))
+    if max_items <= 0:
+        return []
+    if len(ranked) > max_items:
+        ranked = ranked[:max_items]
+        if whole_top not in ranked:
+            ranked[-1] = whole_top
+            ranked.sort(key=lambda i: (-float(best[i]), i))
+    return [{"name": names[i], "score": round(float(best[i]), 3)} for i in ranked]
+
+
+def classify_regions(regions: list[Image.Image], names) -> list[str]:
+    names = list(names)
+    if not names:
+        return []
+    region_scores = scores(regions, names)
+    return [names[int(row.argmax())] for row in region_scores]

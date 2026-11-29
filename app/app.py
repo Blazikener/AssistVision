@@ -25,6 +25,7 @@ import random
 import re
 import shutil
 import sqlite3
+import threading
 import urllib.error
 import sys
 from datetime import date, datetime, timedelta
@@ -62,11 +63,20 @@ CREATE TABLE IF NOT EXISTS meal_items (id INTEGER PRIMARY KEY, meal_id INTEGER N
 CREATE TABLE IF NOT EXISTS captures (id INTEGER PRIMARY KEY, meal_id TEXT NOT NULL, phase TEXT NOT NULL,
   resident_id INTEGER, label TEXT, created TEXT NOT NULL, frames INTEGER NOT NULL, source TEXT NOT NULL,
   framesize TEXT, sensor TEXT, folder TEXT NOT NULL, UNIQUE (meal_id, phase));
+CREATE TABLE IF NOT EXISTS analyses (meal_id TEXT PRIMARY KEY, updated TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('identifying', 'identified', 'analysing', 'done', 'error', 'unavailable')),
+  foods TEXT, items TEXT, method TEXT, eaten_pct REAL, protein_g REAL, error TEXT);
 """
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 MEAL_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 GLASSES_ERRORS = (OSError, urllib.error.URLError, ValueError, KeyError, glasses_client.GlassesError)
+
+
+def load_foods(path: str) -> list[dict]:
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return [{"name": row["name"].strip(), "protein_g": float(row["protein_g"])}
+                for row in csv.DictReader(f) if row.get("name", "").strip()]
 
 
 def create_app(db_path: str | None = None, today: date | None = None, meals_root: str | None = None,
@@ -76,6 +86,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     app.config["TODAY"] = today
     app.config["MEALS"] = meals_root or os.environ.get("MEALS_ROOT", os.path.join(ROOT, "data", "meals"))
     app.config["GLASSES"] = glasses or os.environ.get("GLASSES_HOST", "assistvision-glasses.local")
+    app.config["FOODS"] = os.environ.get("FOODS_CSV", os.path.join(ROOT, "data", "foods.csv"))
+    app.config["ANALYSE"] = os.environ.get("ANALYSE", "thread")
 
     def db():
         if "db" not in g:
@@ -519,20 +531,248 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                         continue
         db().commit()
 
+    analysis_locks, analysis_locks_lock = {}, threading.Lock()
+    unavailable_message = "install requirements-food.txt to identify food"
+
+    def analysis_lock(meal_id):
+        with analysis_locks_lock:
+            return analysis_locks.setdefault(meal_id, threading.Lock())
+
+    def analysis_data(meal_id):
+        row = db().execute("SELECT * FROM analyses WHERE meal_id = ?", (meal_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        for key in ("foods", "items"):
+            result[key] = json.loads(result[key]) if result[key] else None
+        return result
+
+    def save_analysis(meal_id, status, foods=None, items=None, method=None, eaten_pct=None, protein_g=None, error=None):
+        db().execute("INSERT INTO analyses (meal_id, updated, status, foods, items, method, eaten_pct, protein_g, error) "
+                     "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(meal_id) DO UPDATE SET "
+                     "updated=excluded.updated, status=excluded.status, foods=excluded.foods, items=excluded.items, "
+                     "method=excluded.method, eaten_pct=excluded.eaten_pct, protein_g=excluded.protein_g, error=excluded.error",
+                     (meal_id, datetime.now().isoformat(timespec="seconds"), status,
+                      json.dumps(foods, ensure_ascii=False) if foods is not None else None,
+                      json.dumps(items, ensure_ascii=False) if items is not None else None,
+                      method, eaten_pct, protein_g, error))
+        db().commit()
+
+    def analysis_tools():
+        try:
+            import cv2
+            import food_id
+            import plate_items
+            if not food_id.available():
+                return None
+            return cv2, food_id, plate_items
+        except Exception:
+            return None
+
+    def centre_frame(cv2, meal_id, phase):
+        folder = capture_folder(meal_id, phase)
+        frames = sorted(name for name in os.listdir(folder) if name.endswith(".jpg"))
+        if not frames:
+            raise ValueError(f"no frames in {phase} burst")
+        image = cv2.imread(os.path.join(folder, frames[len(frames) // 2]))
+        if image is None:
+            raise ValueError(f"could not read centre frame from {phase} burst")
+        return image
+
+    def identify_served(meal_id, cv2, food_id):
+        save_analysis(meal_id, "identifying")
+        image = centre_frame(cv2, meal_id, "served")
+        catalog = load_foods(app.config["FOODS"])
+        names = [food["name"] for food in catalog]
+        if not names:
+            raise ValueError("food list is empty")
+        foods = food_id.identify(image, names)
+        if not foods:
+            raise ValueError("no food identified")
+        save_analysis(meal_id, "identified", foods=foods)
+        return foods
+
+    def analyse_cleared(meal_id, served_image, cleared_image, foods, cv2, food_id, plate_items):
+        catalog = {food["name"].casefold(): food["protein_g"] for food in load_foods(app.config["FOODS"])}
+        names = [food["name"] for food in foods]
+        save_analysis(meal_id, "analysing", foods=foods)
+        method, eaten_pct = None, None
+        final_items = []
+        if len(names) >= 2:
+            try:
+                clusters = plate_items.items_eaten(served_image, cleared_image, len(names))
+            except ValueError:
+                clusters = None
+            if clusters is not None:
+                served_view, _ = plate_items.view(served_image)
+                n = served_view.shape[0]
+                regions = []
+                for item in clusters:
+                    cx, cy = n / 2 + item["x"] * 1000, n / 2 - item["y"] * 1000
+                    x, y = int(round(cx)), int(round(cy))
+                    regions.append(served_view[max(0, y - 40):min(n, y + 40),
+                                               max(0, x - 40):min(n, x + 40)])
+                assigned = food_id.classify_regions(regions, names)
+                grouped = {}
+                for cluster, name in zip(clusters, assigned):
+                    area = max(0.0, float(cluster["served_cm2"]))
+                    pct = min(max(float(cluster["eaten_pct"]), 0.0), 100.0)
+                    if area:
+                        item = grouped.setdefault(name, {"area": 0.0, "eaten": 0.0})
+                        item["area"] += area
+                        item["eaten"] += area * pct
+                total_area = sum(item["area"] for item in grouped.values())
+                if total_area:
+                    for name, item in grouped.items():
+                        pct = item["eaten"] / item["area"]
+                        final_items.append({"name": name, "eaten_pct": round(pct, 1),
+                                            "protein_g": float(catalog.get(name.casefold(), 0))})
+                    eaten_pct = sum(item["eaten"] for item in grouped.values()) / total_area
+                    method = clusters[0].get("method", "mat")
+        if not final_items:
+            result = plate_items.plate_eaten(served_image, cleared_image)
+            eaten_pct = float(result["eaten_pct"])
+            method = result["method"]
+            final_items = [{"name": name, "eaten_pct": round(eaten_pct, 1),
+                            "protein_g": float(catalog.get(name.casefold(), 0))} for name in names]
+        protein_g = sum(item["protein_g"] * item["eaten_pct"] / 100 for item in final_items)
+        save_analysis(meal_id, "done", foods=foods, items=final_items, method=method,
+                      eaten_pct=float(eaten_pct), protein_g=protein_g)
+        served = db().execute("SELECT resident_id, label, created FROM captures "
+                              "WHERE meal_id = ? AND phase = 'served'", (meal_id,)).fetchone()
+        if (served and served["resident_id"] is not None and
+                db().execute("SELECT 1 FROM residents WHERE id = ?", (served["resident_id"],)).fetchone() and
+                db().execute("SELECT 1 FROM meals WHERE capture_id = ? LIMIT 1", (meal_id,)).fetchone() is None):
+            label = served["label"] or ", ".join(food["name"].capitalize() for food in foods)
+            meal_items = [{"name": item["name"].capitalize(), "protein_g": item["protein_g"],
+                           "eaten_pct": item["eaten_pct"]} for item in final_items]
+            record_meal(served["resident_id"], served["created"][:16], label, 100, 100 - eaten_pct,
+                        "photo", meal_items, capture_id=meal_id)
+
+    def analyse_locked(meal_id, phase, force=False):
+        tools = analysis_tools()
+        if tools is None:
+            previous = analysis_data(meal_id)
+            save_analysis(meal_id, "unavailable", foods=previous.get("foods") if previous else None,
+                          error=unavailable_message)
+            return
+        cv2, food_id, plate_items = tools
+        if phase == "served":
+            current = analysis_data(meal_id)
+            if not force and current and current["status"] == "done":
+                return
+            foods = identify_served(meal_id, cv2, food_id)
+            if db().execute("SELECT 1 FROM captures WHERE meal_id = ? AND phase = 'cleared'",
+                            (meal_id,)).fetchone():
+                analyse_cleared(meal_id, centre_frame(cv2, meal_id, "served"),
+                                centre_frame(cv2, meal_id, "cleared"), foods, cv2, food_id, plate_items)
+        elif phase == "cleared":
+            current = analysis_data(meal_id)
+            if current and current["status"] == "done":
+                return
+            foods = current["foods"] if current and current["status"] in ("identified", "done") else None
+            if not foods:
+                foods = identify_served(meal_id, cv2, food_id)
+            analyse_cleared(meal_id, centre_frame(cv2, meal_id, "served"),
+                            centre_frame(cv2, meal_id, "cleared"), foods, cv2, food_id, plate_items)
+
+    def save_analysis_error(meal_id, error):
+        previous = analysis_data(meal_id)
+        save_analysis(meal_id, "error", foods=previous.get("foods") if previous else None,
+                      items=previous.get("items") if previous else None,
+                      method=previous.get("method") if previous else None,
+                      eaten_pct=previous.get("eaten_pct") if previous else None,
+                      protein_g=previous.get("protein_g") if previous else None, error=str(error))
+
+    def analyse(meal_id, phase):
+        try:
+            with analysis_lock(meal_id):
+                analyse_locked(meal_id, phase)
+        except Exception as error:
+            app.logger.exception("Food analysis failed for capture %s", meal_id)
+            try:
+                save_analysis_error(meal_id, error)
+            except Exception:
+                app.logger.exception("Could not save food analysis error for capture %s", meal_id)
+
+    def reanalyse(meal_id):
+        try:
+            with analysis_lock(meal_id):
+                tools = analysis_tools()
+                if tools is None:
+                    previous = analysis_data(meal_id)
+                    save_analysis(meal_id, "unavailable", foods=previous.get("foods") if previous else None,
+                                  error=unavailable_message)
+                    return
+                cv2, food_id, plate_items = tools
+                foods = identify_served(meal_id, cv2, food_id)
+                if db().execute("SELECT 1 FROM captures WHERE meal_id = ? AND phase = 'cleared'",
+                                (meal_id,)).fetchone():
+                    analyse_cleared(meal_id, centre_frame(cv2, meal_id, "served"),
+                                    centre_frame(cv2, meal_id, "cleared"), foods, cv2, food_id, plate_items)
+        except Exception as error:
+            app.logger.exception("Food analysis failed for capture %s", meal_id)
+            try:
+                save_analysis_error(meal_id, error)
+            except Exception:
+                app.logger.exception("Could not save food analysis error for capture %s", meal_id)
+
+    def start_analysis_thread(meal_id, target, *args):
+        def run():
+            with app.app_context():
+                target(meal_id, *args)
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as error:
+            app.logger.exception("Could not start food analysis for capture %s", meal_id)
+            try:
+                save_analysis_error(meal_id, error)
+            except Exception:
+                app.logger.exception("Could not save food analysis error for capture %s", meal_id)
+
+    def dispatch_analysis(meal_id, phase):
+        mode = app.config.get("ANALYSE", "thread")
+        if mode == "off":
+            return
+        if mode == "sync":
+            analyse(meal_id, phase)
+            return
+        start_analysis_thread(meal_id, analyse, phase)
+
+    def dispatch_reanalysis(meal_id):
+        mode = app.config.get("ANALYSE", "thread")
+        if mode == "off":
+            return
+        if mode == "sync":
+            reanalyse(meal_id)
+            return
+        start_analysis_thread(meal_id, reanalyse)
+
     def capture_rows(rid=None):
         sync_captures()
         q = ("SELECT c.*, r.name AS resident, linked.served_g AS recorded_served_g, "
-             "linked.left_g AS recorded_left_g FROM captures c LEFT JOIN residents r ON r.id = c.resident_id "
-             "LEFT JOIN meals linked ON linked.capture_id = c.meal_id"
+             "linked.left_g AS recorded_left_g, a.updated AS analysis_updated, a.status AS analysis_status, "
+             "a.foods AS analysis_foods, a.items AS analysis_items, a.method AS analysis_method, "
+             "a.eaten_pct AS analysis_eaten_pct, a.protein_g AS analysis_protein_g, a.error AS analysis_error "
+             "FROM captures c LEFT JOIN residents r ON r.id = c.resident_id "
+             "LEFT JOIN meals linked ON linked.capture_id = c.meal_id "
+             "LEFT JOIN analyses a ON a.meal_id = c.meal_id"
              + (" WHERE c.resident_id = ?" if rid else "") + " ORDER BY c.created DESC")
         meals = {}
         for c in db().execute(q, (rid,) if rid else ()):
             m = meals.setdefault(c["meal_id"], {"meal_id": c["meal_id"], "resident": None, "resident_id": None,
-                                                "label": "", "created": c["created"], "recorded": None})
+                                                "label": "", "created": c["created"], "recorded": None,
+                                                "analysis": None})
             urls = frame_urls(c["meal_id"], c["phase"])
             m[c["phase"]] = dict(c, thumb=urls[len(urls) // 2] if urls else None)
             if c["recorded_served_g"] is not None:
                 m["recorded"] = meal_intake(c["recorded_served_g"], c["recorded_left_g"]).get("eaten_pct")
+            if c["analysis_status"] is not None:
+                m["analysis"] = {"updated": c["analysis_updated"], "status": c["analysis_status"],
+                                 "foods": json.loads(c["analysis_foods"]) if c["analysis_foods"] else [],
+                                 "items": json.loads(c["analysis_items"]) if c["analysis_items"] else [],
+                                 "method": c["analysis_method"], "eaten_pct": c["analysis_eaten_pct"],
+                                 "protein_g": c["analysis_protein_g"], "error": c["analysis_error"]}
             m["resident"] = m["resident"] or c["resident"]
             m["resident_id"] = m["resident_id"] or c["resident_id"]
             m["label"] = m["label"] or c["label"]
@@ -612,6 +852,21 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         record_meal(rid, served["created"][:16], label, served_g, left_g, source, item_rows, capture_id=meal_id)
         return redirect(url_for("capture_detail", meal_id=meal_id))
 
+    @app.post("/capture/m/<meal_id>/analyse")
+    def capture_analyse(meal_id):
+        if not MEAL_ID.match(meal_id) or db().execute("SELECT 1 FROM captures WHERE meal_id = ?", (meal_id,)).fetchone() is None:
+            abort(404)
+        dispatch_reanalysis(meal_id)
+        return redirect(url_for("capture_detail", meal_id=meal_id))
+
+    @app.post("/capture/m/<meal_id>/unrecord")
+    def capture_unrecord(meal_id):
+        db().execute("DELETE FROM meal_items WHERE meal_id IN (SELECT id FROM meals WHERE capture_id = ?)",
+                     (meal_id,))
+        db().execute("DELETE FROM meals WHERE capture_id = ?", (meal_id,))
+        db().commit()
+        return redirect(url_for("capture_detail", meal_id=meal_id))
+
     @app.post("/capture/m/<meal_id>/delete")
     def capture_delete(meal_id):
         if not MEAL_ID.match(meal_id):
@@ -654,6 +909,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         except GLASSES_ERRORS as e:
             return jsonify(error=str(e)), 409 if isinstance(e, glasses_client.GlassesError) else 502
         store_capture(meta, rid, label, "glasses")
+        dispatch_analysis(meal_id, phase)
         return jsonify(meta=meta, frames=frame_urls(meal_id, phase), folder=capture_folder(meal_id, phase)), 201
 
     @app.post("/capture/upload")
@@ -672,6 +928,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         except glasses_client.GlassesError as e:
             return jsonify(error=str(e)), 409
         store_capture(meta, rid, label, "webcam")
+        dispatch_analysis(meal_id, phase)
         return jsonify(meta=meta, frames=frame_urls(meal_id, phase), folder=capture_folder(meal_id, phase)), 201
 
     @app.get("/capture/meals/<meal_id>/<phase>/<name>")

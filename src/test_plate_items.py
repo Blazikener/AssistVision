@@ -2,7 +2,7 @@
 import cv2
 import numpy as np
 
-from plate_items import ARUCO, MAT_MARKERS, items_eaten
+from plate_items import ARUCO, MAT_MARKERS, items_eaten, plate_eaten
 
 S, CX, CY = 2000.0, 600, 450  # px per m, plate centre in the image
 
@@ -42,11 +42,34 @@ def test_clean_plate_is_all_eaten():
 
 
 def test_needs_both_markers():
-    img = scene([(0.0, 0.0, 0.05, DAL)])
-    img[:, :400] = 120
+    img = np.full((900, 1200, 3), 120, np.uint8)
     try:
         items_eaten(img, img, 1)
     except ValueError:
+        return
+    raise AssertionError("expected ValueError")
+
+
+def test_plate_outline_estimates_eaten_area():
+    served = np.full((600, 800, 3), (65, 65, 65), np.uint8)
+    cv2.ellipse(served, (400, 300), (300, 200), 20, 0, 360, (175, 175, 175), -1)
+    cv2.ellipse(served, (340, 300), (42, 30), 0, 0, 360, (30, 80, 210), -1)
+    cv2.ellipse(served, (460, 300), (42, 30), 0, 0, 360, (30, 80, 210), -1)
+    cleared = np.full_like(served, (65, 65, 65))
+    cv2.ellipse(cleared, (400, 300), (300, 200), 20, 0, 360, (175, 175, 175), -1)
+    cv2.ellipse(cleared, (340, 300), (42, 30), 0, 0, 360, (30, 80, 210), -1)
+    result = plate_eaten(served, cleared)
+    assert result["method"] == "plate"
+    assert abs(result["eaten_area_pct"] - 50) <= 8, result
+    items = items_eaten(served, cleared, 1)
+    assert items and items[0]["method"] == "plate"
+
+
+def test_plate_outline_rejects_empty_image():
+    try:
+        plate_eaten(np.full((600, 800, 3), 65, np.uint8), np.full((600, 800, 3), 65, np.uint8))
+    except ValueError as e:
+        assert str(e) == "no plate found"
         return
     raise AssertionError("expected ValueError")
 
