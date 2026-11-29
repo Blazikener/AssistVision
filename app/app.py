@@ -251,12 +251,13 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         rid = int(rid) if str(rid or "").isdigit() else None
         if rid is not None and db().execute("SELECT 1 FROM residents WHERE id = ?", (rid,)).fetchone() is None:
             abort(make_response(jsonify(error="unknown resident"), 400))
-        if phase == "cleared":
-            served = db().execute("SELECT resident_id FROM captures WHERE meal_id = ? AND phase = 'served'",
+        label = str(f.get("label", "")).strip()[:200]
+        if phase == "cleared":  # the cleared burst belongs to the served burst's resident and dish
+            served = db().execute("SELECT resident_id, label FROM captures WHERE meal_id = ? AND phase = 'served'",
                                   (meal_id,)).fetchone()
-            if served and rid is None:
-                rid = served["resident_id"]
-        return meal_id, phase, rid, str(f.get("label", "")).strip()[:200]
+            if served:
+                rid, label = served["resident_id"] if served["resident_id"] is not None else rid, served["label"] or label
+        return meal_id, phase, rid, label
 
     def capture_folder(meal_id, phase):
         return os.path.abspath(os.path.join(app.config["MEALS"], meal_id, phase))
