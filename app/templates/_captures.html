@@ -1,6 +1,6 @@
 {% if captures %}
 <table class="list captures">
-  <thead><tr><th>Meal</th><th>Resident</th><th>Served</th><th>Cleared</th><th></th></tr></thead>
+  <thead><tr><th>Meal</th><th>Resident</th><th>Served</th><th>Leftovers (optional)</th><th></th></tr></thead>
   <tbody>
   {% for m in captures %}
   <tr>
@@ -9,7 +9,7 @@
     <td>{{ m.resident or '–' }}</td>
     {% for ph in ('served', 'cleared') %}{% set c = m[ph] %}
     <td>{% if c %}<div class="shot">{% if c.thumb %}<img src="{{ c.thumb }}" alt="">{% endif %}<div><div>{{ c.created|hm }}, {{ c.created|dshort }}</div><div class="muted">{{ c.frames }} frames · {{ c.source }}</div></div></div>
-        {% else %}<span class="muted">{{ 'Waiting for cleared burst' if ph == 'cleared' else '–' }}</span>{% endif %}</td>
+        {% else %}<span class="muted">{{ 'Optional' if ph == 'cleared' else '–' }}</span>{% endif %}</td>
     {% endfor %}
     <td class="num">
       {% if m.analysis and m.analysis.status == 'identifying' %}<span class="muted">identifying…</span>

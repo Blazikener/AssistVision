@@ -1,57 +1,91 @@
 {% extends "base.html" %}
 {% block title %}{{ m.meal_id }} · AssistVision Care{% endblock %}
 {% block body %}
-<a class="back" href="{{ url_for('capture') }}">← All captures</a>
+<a class="back" href="{{ url_for('capture') }}">← Captures</a>
 <div class="row head">
   <div><h1>{{ m.meal_id }}</h1>
-    <p class="muted">{% if m.resident %}<a href="{{ url_for('dashboard', rid=m.resident_id) }}">{{ m.resident }}</a>{% else %}No resident{% endif %}{% if m.label %} · {{ m.label }}{% endif %}</p></div>
-  <form method="post" action="{{ url_for('capture_delete', meal_id=m.meal_id) }}" onsubmit="return confirm('Delete both bursts of {{ m.meal_id }} from this computer?')">
-    <button class="btn danger">Delete</button></form>
+    <p class="muted">{% if m.resident %}<a href="{{ url_for('dashboard', rid=m.resident_id) }}">{{ m.resident }}</a>{% else %}Profile entry{% endif %}{% if m.label %} · {{ m.label }}{% endif %}</p>
+  </div>
+  <form method="post" action="{{ url_for('capture_delete', meal_id=m.meal_id) }}"
+        onsubmit='return confirm({{ ("Delete capture " ~ m.meal_id ~ " and its meal record?")|tojson }})'>
+    <button class="btn danger">Delete capture</button>
+  </form>
 </div>
+
 {% for ph in ('served', 'cleared') %}{% set c = m[ph] %}
-<h3>{{ ph|capitalize }}</h3>
+<h3>{{ 'Served photo' if ph == 'served' else 'Leftovers photo (optional)' }}</h3>
 {% if c %}
 <p class="muted">{{ c.created|hm }}, {{ c.created|dshort }} · {{ c.frames }} frames · {{ c.source }}{% if c.sensor %} · {{ c.sensor }}{% endif %}{% if c.framesize %} · {{ c.framesize }}{% endif %}<br>
 Stored in <code>{{ c.folder }}</code></p>
-<div class="thumbs">{% for u in frames[ph] %}<a href="{{ u }}" target="_blank"><img src="{{ u }}" alt="{{ ph }} frame {{ loop.index0 }}"></a>{% endfor %}</div>
-{% else %}<p class="muted">Not taken yet. <a href="{{ url_for('capture') }}?meal_id={{ m.meal_id }}&phase={{ ph }}">Take the {{ ph }} burst</a>.</p>{% endif %}
+<div class="thumbs">{% for u in frames[ph] %}<a href="{{ u }}" target="_blank" rel="noopener"><img src="{{ u }}" alt="{{ ph }} frame {{ loop.index0 }}"></a>{% endfor %}</div>
+{% elif ph == 'cleared' %}
+<p class="muted">No leftovers photo. The served-photo entry is complete and recorded.</p>
+{% else %}<p class="muted">No served photo saved.</p>{% endif %}
 {% endfor %}
-<section>
-  <h3>Identified food</h3>
+
+<section class="panel">
+  <h2>Food and nutrition</h2>
+  {% set nutrition_items = m.analysis['items'] if m.analysis and m.analysis['items'] else meal['items'] if meal and meal['items'] else [] %}
   {% if m.analysis %}
     {% if m.analysis.foods %}
-    <div class="foods">{% for f in m.analysis.foods %}<span class="food">{{ f.name }}{% if f.score is not none %} {{ (f.score * 100)|round|int }}%{% endif %}</span>{% endfor %}</div>
+    <div class="foods">{% for food in m.analysis.foods %}<span class="food">{{ food.name }}{% if food.score is not none %} {{ (food.score * 100)|round|int }}%{% endif %}</span>{% endfor %}</div>
     {% endif %}
     {% if m.analysis.status == 'identifying' %}<p class="muted">Identifying food…</p>
-    {% elif m.analysis.status == 'analysing' %}<p class="muted">Analysing the cleared plate…</p>
+    {% elif m.analysis.status == 'identified' %}<p class="muted">Calculating quantity and nutrition…</p>
+    {% elif m.analysis.status == 'analysing' %}<p class="muted">Updating intake from leftovers…</p>
     {% elif m.analysis.status == 'error' or m.analysis.status == 'unavailable' %}<p class="muted">{{ m.analysis.error }}</p>
-    {% elif m.analysis.status == 'identified' %}<p class="muted">Food identified; take a cleared burst to calculate intake.</p>{% endif %}
-    {% if m.analysis.method %}<p class="muted">{{ 'measured on the marker mat' if m.analysis.method == 'mat' else 'estimated from the plate outline, no mat' }}</p>{% endif %}
-    {% if m.analysis['items'] %}
-    <table class="list"><thead><tr><th>Food</th><th class="num">Eaten</th><th class="num">Protein</th></tr></thead><tbody>
-      {% for i in m.analysis['items'] %}<tr><td>{{ i.name }}</td><td class="num">{{ i.eaten_pct|pct }}</td><td class="num">{{ i.protein_g|round(1) }} g</td></tr>{% endfor %}
-    </tbody></table>
+    {% elif m.analysis.status == 'done' %}<p class="muted">Analysis complete.</p>{% endif %}
+    {% if m.analysis.method %}<p class="muted">
+      {{ 'Quantity measured with the marker mat' if m.analysis.method == 'mat' else
+         'Quantity estimated from the plate outline, no mat' if m.analysis.method == 'plate' else
+         'Quantity estimated using a typical serving' }}
+    </p>{% endif %}
+    {% if nutrition_items %}
+    <div class="scroll"><table class="list">
+      <thead><tr><th>Food</th><th class="num">Grams</th><th class="num">kcal</th><th class="num">Protein</th><th class="num">Carbs</th><th class="num">Fat</th><th class="num">Eaten</th><th>Quantity</th></tr></thead>
+      <tbody>{% for item in nutrition_items %}
+        <tr><td>{{ item.name }}</td><td class="num">{{ item.grams if item.grams is not none else '–' }}{% if item.grams is not none %} g{% endif %}</td>
+          <td class="num">{{ item.kcal if item.kcal is not none else '–' }}</td>
+          <td class="num">{{ item.protein_g if item.protein_g is not none else '–' }}{% if item.protein_g is not none %} g{% endif %}</td>
+          <td class="num">{{ item.carbs_g if item.carbs_g is not none else '–' }}{% if item.carbs_g is not none %} g{% endif %}</td>
+          <td class="num">{{ item.fat_g if item.fat_g is not none else '–' }}{% if item.fat_g is not none %} g{% endif %}</td>
+          <td class="num">{{ item.eaten_pct|pct }}</td>
+          <td>{% if item.quantity == 'mat' %}<span class="tag">measured (mat)</span>
+              {% elif item.quantity == 'plate' %}<span class="tag">estimated (plate)</span>
+              {% elif item.quantity == 'serving' %}<span class="tag">typical serving</span>{% else %}<span class="muted">–</span>{% endif %}</td></tr>
+      {% endfor %}
+        <tr class="total"><th>Total</th><th class="num">{{ (m.analysis.grams if m.analysis else meal.grams)|round|int if (m.analysis.grams if m.analysis else meal.grams) is not none else '–' }} g</th>
+          <th class="num">{{ (m.analysis.kcal if m.analysis else meal.kcal)|round|int if (m.analysis.kcal if m.analysis else meal.kcal) is not none else '–' }}</th>
+          <th class="num">{{ m.analysis.protein_g if m.analysis else meal.protein_g }} g</th>
+          <th class="num">{{ m.analysis.carbs_g if m.analysis else meal.carbs_g }} g</th>
+          <th class="num">{{ m.analysis.fat_g if m.analysis else meal.fat_g }} g</th>
+          <th class="num">{{ (m.analysis.eaten_pct if m.analysis else meal.eaten_pct)|pct }}</th><th></th></tr>
+      </tbody>
+    </table></div>
     {% endif %}
-    {% if m.analysis.status == 'done' %}<p><strong>{{ m.analysis.eaten_pct|pct }} eaten · {{ m.analysis.protein_g|round(1) }} g protein</strong></p>{% endif %}
   {% else %}<p class="muted">Food analysis has not run yet.</p>{% endif %}
-  <form method="post" action="{{ url_for('capture_analyse', meal_id=m.meal_id) }}"><button class="btn">Analyse again</button></form>
-  {% if meal %}<form method="post" action="{{ url_for('capture_unrecord', meal_id=m.meal_id) }}" onsubmit="return confirm('Undo the meal record?')"><button class="btn danger">Undo record</button></form>{% endif %}
+  <div class="row">
+    <form method="post" action="{{ url_for('capture_analyse', meal_id=m.meal_id) }}"><button class="btn ghost">Analyse again</button></form>
+    {% if meal %}<form method="post" action="{{ url_for('capture_unrecord', meal_id=m.meal_id) }}"
+      onsubmit='return confirm({{ ("Undo the meal record for " ~ m.meal_id ~ "?")|tojson }})'><button class="btn danger">Undo record</button></form>{% endif %}
+  </div>
 </section>
+
 {% if meal %}
-<p>Recorded: {{ meal.eaten_pct|pct }} eaten for <a href="{{ url_for('dashboard', rid=meal.resident_id) }}">{{ meal.resident }}</a>, {{ meal.served_at }}</p>
-{% elif m.served and m.cleared %}
+<p>Meal recorded for <a href="{{ url_for('dashboard', rid=meal.resident_id) }}">{{ meal.resident }}</a>
+  · {{ meal.served_at }} · {{ meal.served_g|round|int }} g served · {{ meal.eaten_pct|pct }} eaten.</p>
+{% elif m.served %}
 {% set analysis = m.analysis %}
 {% set guessed_items = analysis['items']|map(attribute='name')|map('capitalize')|join(', ') if analysis and analysis['items'] else analysis.foods|map(attribute='name')|map('capitalize')|join(', ') if analysis and analysis.foods else m.label %}
 {% set guessed_label = m.label or (analysis.foods|map(attribute='name')|map('capitalize')|join(', ') if analysis and analysis.foods else '') %}
-<h3>Record this meal</h3>
+<h3>Record manually</h3>
 <form method="post" action="{{ url_for('capture_record', meal_id=m.meal_id) }}" class="form">
-  <label>Resident <select name="resident_id"><option value="">–</option>{% for r in residents %}<option value="{{ r.id }}" {% if r.id == m.resident_id %}selected{% endif %}>{{ r.name }}</option>{% endfor %}</select></label>
   <label>Meal <input name="label" value="{{ guessed_label }}" placeholder="What was served"></label>
-  <label>Eaten % <input name="eaten_pct" type="number" min="0" max="100" step="any" value="{{ analysis.eaten_pct if analysis and analysis.eaten_pct is not none else '' }}"></label>
+  <label>Eaten % <input name="eaten_pct" type="number" min="0" max="100" step="any" value="{{ analysis.eaten_pct if analysis and analysis.eaten_pct is not none else 100 }}"></label>
   <label>Or served g <input name="served_g" type="number" min="1" step="any"></label>
   <label>Left g <input name="left_g" type="number" min="0" step="any"></label>
-  <label>Items <input name="items" value="{{ guessed_items }}" placeholder="Comma-separated names"></label>
-  <button class="btn">Save</button>
+  <label>Items <input name="items" value="{{ guessed_items }}" placeholder="Comma-separated food names"></label>
+  <button class="btn">Save entry</button>
 </form>
 {% endif %}
 {% endblock %}
