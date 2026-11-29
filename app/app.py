@@ -728,6 +728,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 app.logger.exception("Could not save food analysis error for capture %s", meal_id)
 
     def start_analysis_thread(meal_id, target, *args):
+        if analysis_lock(meal_id).locked():
+            return
+
         def run():
             with app.app_context():
                 target(meal_id, *args)
