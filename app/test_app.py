@@ -169,8 +169,14 @@ def test_records_api_and_csv_exports():
     assert meals_csv.mimetype == "text/csv" and len(rows) == 83
     assert rows[0] == ["id", "served_at", "resident", "label", "served_g", "left_g", "eaten_pct", "source",
                        "capture_id", "items"]
+    unsafe_meal = c.post("/api/meals", json={"resident_id": 1, "when": "2026-10-14T23:59",
+                                             "served_g": 200, "left_g": 100,
+                                             "label": "=HYPERLINK(1)"})
+    assert unsafe_meal.status_code == 201
+    unsafe_rows = list(csv.reader(StringIO(c.get("/records/meals.csv").get_data(as_text=True))))
+    assert unsafe_rows[1][3] == "'=HYPERLINK(1)"
     cap = c.post("/capture/upload", content_type="multipart/form-data", data={
-        "meal_id": "csv-cap", "phase": "served", "resident_id": "1",
+        "meal_id": "csv-cap", "phase": "served", "resident_id": "1", "label": "=HYPERLINK(1)",
         "frames": [(BytesIO(JPEG), "f.jpg")]})
     assert cap.status_code == 201
     captures_csv = c.get("/records/captures.csv")
@@ -178,6 +184,7 @@ def test_records_api_and_csv_exports():
     assert captures_csv.mimetype == "text/csv" and len(cap_rows) == 2
     assert cap_rows[0] == ["meal_id", "phase", "resident", "label", "created", "frames", "source", "framesize",
                            "sensor", "folder"]
+    assert cap_rows[1][3] == "'=HYPERLINK(1)"
 
 
 def test_empty_app_demo_and_resident_management():

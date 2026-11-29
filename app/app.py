@@ -73,6 +73,12 @@ MEAL_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 GLASSES_ERRORS = (OSError, urllib.error.URLError, ValueError, KeyError, glasses_client.GlassesError)
 
 
+def csv_safe(value):
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
 def load_foods(path: str) -> list[dict]:
     with open(path, newline="", encoding="utf-8-sig") as f:
         return [{"name": row["name"].strip(), "protein_g": float(row["protein_g"])}
@@ -312,12 +318,14 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         meals = records_meals(where, params)
         output = io.StringIO(newline="")
         writer = csv.writer(output)
-        writer.writerow(("id", "served_at", "resident", "label", "served_g", "left_g", "eaten_pct", "source",
-                         "capture_id", "items"))
+        writer.writerow(csv_safe(value) for value in (
+            "id", "served_at", "resident", "label", "served_g", "left_g", "eaten_pct", "source",
+            "capture_id", "items"))
         for meal in meals:
-            writer.writerow((meal["id"], meal["served_at"], meal["resident"], meal["label"], meal["served_g"],
-                             meal["left_g"], meal["eaten_pct"], meal["source"], meal["capture_id"],
-                             ";".join(meal["items"])))
+            writer.writerow(csv_safe(value) for value in (
+                meal["id"], meal["served_at"], meal["resident"], meal["label"], meal["served_g"],
+                meal["left_g"], meal["eaten_pct"], meal["source"], meal["capture_id"],
+                ";".join(meal["items"])))
         return Response(output.getvalue(), mimetype="text/csv",
                         headers={"Content-Disposition": "attachment; filename=meals.csv"})
 
@@ -329,9 +337,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                             "LEFT JOIN residents r ON r.id = c.resident_id ORDER BY c.created DESC").fetchall()
         output = io.StringIO(newline="")
         writer = csv.writer(output)
-        writer.writerow(("meal_id", "phase", "resident", "label", "created", "frames", "source", "framesize",
-                         "sensor", "folder"))
-        writer.writerows(tuple(row) for row in rows)
+        writer.writerow(csv_safe(value) for value in (
+            "meal_id", "phase", "resident", "label", "created", "frames", "source", "framesize", "sensor", "folder"))
+        for row in rows:
+            writer.writerow(csv_safe(value) for value in row)
         return Response(output.getvalue(), mimetype="text/csv",
                         headers={"Content-Disposition": "attachment; filename=captures.csv"})
 
