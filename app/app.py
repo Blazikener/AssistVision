@@ -525,27 +525,31 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
         day_meals = meals_for(selected, selected)
         all_items = [item for meal in day_meals for item in meal["items"]]
-        served = sum(meal["served_g"] for meal in day_meals)
-        eaten = sum(meal["served_g"] - meal["left_g"] for meal in day_meals)
-        has_leftovers = any(meal["left_g"] > 0 or captures.get(meal["capture_id"], {}).get("cleared") for meal in day_meals)
+        def measured(meal):
+            return (meal["source"] != "camera" or meal["left_g"] > 0
+                    or captures.get(meal["capture_id"], {}).get("cleared"))
+
+        day_measured = [meal for meal in day_meals if measured(meal)]
+        served = sum(meal["served_g"] for meal in day_measured)
+        eaten = sum(meal["served_g"] - meal["left_g"] for meal in day_measured)
         totals_day = {"entries": len(day_meals), "grams": sum(meal["served_g"] for meal in day_meals),
                       "kcal": totals(all_items, "kcal"), "protein_g": totals(all_items, "protein_g"),
                       "carbs_g": totals(all_items, "carbs_g"), "fat_g": totals(all_items, "fat_g"),
-                      "eaten_pct": 100 * eaten / served if has_leftovers and served else None}
+                      "eaten_pct": 100 * eaten / served if day_measured and served else None}
         first_day = selected - timedelta(days=6)
         recent = meals_for(first_day, selected)
         week = []
         for offset in range(7):
             day = first_day + timedelta(days=offset)
             entries = [meal for meal in recent if meal["served_at"][:10] == day.isoformat()]
-            total_served = sum(meal["served_g"] for meal in entries)
-            total_eaten = sum(meal["served_g"] - meal["left_g"] for meal in entries)
+            measured_entries = [meal for meal in entries if measured(meal)]
+            total_served = sum(meal["served_g"] for meal in measured_entries)
+            total_eaten = sum(meal["served_g"] - meal["left_g"] for meal in measured_entries)
             item_rows = [item for meal in entries for item in meal["items"]]
-            day_has_leftovers = any(meal["left_g"] > 0 or captures.get(meal["capture_id"], {}).get("cleared") for meal in entries)
             week.append({"day": day.isoformat(), "entries": len(entries),
                          "kcal": totals(item_rows, "kcal"), "protein_g": totals(item_rows, "protein_g"),
                          "carbs_g": totals(item_rows, "carbs_g"), "fat_g": totals(item_rows, "fat_g"),
-                         "eaten_pct": 100 * total_eaten / total_served if day_has_leftovers and total_served else None})
+                         "eaten_pct": 100 * total_eaten / total_served if measured_entries and total_served else None})
         contacts = [dict(row) for row in db().execute(
             "SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,))]
         alerts = [dict(row) for row in db().execute(

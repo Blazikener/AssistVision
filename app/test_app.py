@@ -590,6 +590,18 @@ def test_low_intake_alert_created_when_leftovers_complete_streak():
          plate_items.items_on_plate, plate_items.items_eaten, plate_items.view) = originals
 
 
+def test_dashboard_eaten_percent_excludes_unmeasured_camera_meals():
+    app, c = make(seeded=False)
+    with app.app_context():
+        rid = app.db().execute("INSERT INTO residents (name) VALUES ('Dashboard test')").lastrowid
+        app.record_meal(rid, "2026-10-14T12:00", "Served only", 100, 0, "camera")
+
+    fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
+    assert b'<div class="muted">eaten</div>' not in fragment
+    assert re.search(
+        rb'<tr><td>[^<]*</td><td class="num">1</td>(?:<td class="num">–</td>){5}</tr>', fragment)
+
+
 def test_three_served_captures_are_dashboard_entries():
     import cv2
     import food_id
