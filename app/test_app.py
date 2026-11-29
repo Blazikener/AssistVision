@@ -556,7 +556,7 @@ def test_leftovers_uses_grams_weighted_intake():
             meal = app.db().execute("SELECT served_g, left_g FROM meals WHERE capture_id = 'weighted-left'").fetchone()
             analysis = app.db().execute("SELECT eaten_pct, items FROM analyses WHERE meal_id = 'weighted-left'").fetchone()
             assert meal["served_g"] == expected_served
-            assert meal["left_g"] == expected_left
+            assert abs(meal["left_g"] - expected_left) < 1e-9
             assert abs(analysis["eaten_pct"] - expected_eaten_pct) < 1e-9
 
         assert burst("scale-left", "served").status_code == 201
