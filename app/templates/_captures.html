@@ -1,0 +1,18 @@
+{% if captures %}
+<table class="list captures">
+  <thead><tr><th>Meal</th><th>Resident</th><th>Served</th><th>Cleared</th><th></th></tr></thead>
+  <tbody>
+  {% for m in captures %}
+  <tr>
+    <td><a href="{{ url_for('capture_detail', meal_id=m.meal_id) }}"><strong>{{ m.meal_id }}</strong></a>{% if m.label %}<div class="muted">{{ m.label }}</div>{% endif %}</td>
+    <td>{{ m.resident or '–' }}</td>
+    {% for ph in ('served', 'cleared') %}{% set c = m[ph] %}
+    <td>{% if c %}<div class="shot">{% if c.thumb %}<img src="{{ c.thumb }}" alt="">{% endif %}<div><div>{{ c.created|hm }}, {{ c.created|dshort }}</div><div class="muted">{{ c.frames }} frames · {{ c.source }}</div></div></div>
+        {% else %}<span class="muted">{{ 'Waiting for cleared burst' if ph == 'cleared' else '–' }}</span>{% endif %}</td>
+    {% endfor %}
+    <td class="num"><a href="{{ url_for('capture_detail', meal_id=m.meal_id) }}">View</a></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted">No captures saved yet. Take a served burst above.</p>{% endif %}

@@ -64,15 +64,20 @@ def take_burst(base, trigger=True, timeout_s=30.0):
     return s, frames
 
 
-def save_meal_phase(root, meal_id, phase, st, frames):
+def check_meal_phase(root, meal_id, phase):
+    """Raise before capturing if this burst could not be saved."""
     if phase not in PHASES:
         raise GlassesError(f"phase must be one of {PHASES}")
     mdir = os.path.join(root, meal_id)
     if phase == "cleared" and not os.path.exists(os.path.join(mdir, "served", "meta.json")):
         raise GlassesError(f"meal {meal_id!r} has no served burst yet")
-    d = os.path.join(mdir, phase)
-    if os.path.exists(os.path.join(d, "meta.json")):
+    if os.path.exists(os.path.join(mdir, phase, "meta.json")):
         raise GlassesError(f"meal {meal_id!r} already has a {phase} burst")
+    return os.path.join(mdir, phase)
+
+
+def save_meal_phase(root, meal_id, phase, st, frames):
+    d = check_meal_phase(root, meal_id, phase)
     os.makedirs(d, exist_ok=True)
     for i, f in enumerate(frames):
         with open(os.path.join(d, f"frame_{i:02d}.jpg"), "wb") as fh:
