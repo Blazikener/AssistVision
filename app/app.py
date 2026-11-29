@@ -262,10 +262,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     def capture_folder(meal_id, phase):
         return os.path.abspath(os.path.join(app.config["MEALS"], meal_id, phase))
 
-    def store_capture(meta, rid, label, source):
+    def store_capture(meta, rid, label, source, replace=True):
         """One row per saved burst; the JPEGs stay in data/meals/<meal_id>/<phase>/."""
         folder = capture_folder(meta["meal_id"], meta["phase"])
-        db().execute("INSERT OR REPLACE INTO captures (meal_id, phase, resident_id, label, created, frames, source, "
+        db().execute(f"INSERT OR {'REPLACE' if replace else 'IGNORE'} INTO captures (meal_id, phase, resident_id, label, created, frames, source, "
                      "framesize, sensor, folder) VALUES (?,?,?,?,?,?,?,?,?,?)",
                      (meta["meal_id"], meta["phase"], rid, label,
                       datetime.fromisoformat(meta["time_utc"]).astimezone().strftime("%Y-%m-%dT%H:%M:%S"),
@@ -286,7 +286,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     try:
                         with open(mp) as fh:
                             meta = json.load(fh)
-                        store_capture(meta, None, "", "glasses" if meta.get("fw") != "browser-webcam" else "webcam")
+                        store_capture(meta, None, "", "glasses" if meta.get("fw") != "browser-webcam" else "webcam",
+                                      replace=False)  # never overwrite a row the app saved meanwhile
                     except (OSError, ValueError, KeyError):
                         continue
         db().commit()
