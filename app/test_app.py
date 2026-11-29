@@ -251,7 +251,8 @@ def test_capture_to_meal_recording():
     for phase in ("served", "cleared"):
         assert burst("record-flow", phase, 1).status_code == 201
     assert b"Record this meal" in c.get("/capture/m/record-flow").data
-    recorded = c.post("/capture/m/record-flow/record", data={"eaten_pct": "60", "items": "Rice, Dal"})
+    recorded = c.post("/capture/m/record-flow/record", data={
+        "eaten_pct": "60", "items": "rIcE, Dal, Unknown"})
     assert recorded.status_code == 302
     with app.app_context():
         meal = app.db().execute("SELECT * FROM meals WHERE capture_id = 'record-flow'").fetchone()
@@ -259,7 +260,7 @@ def test_capture_to_meal_recording():
         items = app.db().execute("SELECT name, protein_g, eaten_pct FROM meal_items WHERE meal_id = ? ORDER BY id",
                                  (meal["id"],)).fetchall()
         assert [(i["name"], i["protein_g"], i["eaten_pct"]) for i in items] == [
-            ("Rice", 0, 60), ("Dal", 0, 60)]
+            ("rIcE", 5, 60), ("Dal", 9, 60), ("Unknown", 0, 60)]
         try:
             app.db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source, capture_id) "
                              "VALUES (1, '2026-10-14T12:00', 'duplicate', 100, 50, 'photo', 'record-flow')")

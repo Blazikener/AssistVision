@@ -866,7 +866,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             pct = meal_intake(served_g, left_g).get("eaten_pct")
         else:
             return "", 400
-        item_rows = [{"name": name, "protein_g": 0, "eaten_pct": pct} for name in items]
+        protein = {food["name"].casefold(): food["protein_g"] for food in load_foods(app.config["FOODS"])}
+        item_rows = [{"name": name, "protein_g": protein.get(name.casefold(), 0), "eaten_pct": pct}
+                     for name in items]
         try:
             record_meal(rid, served["created"][:16], label, served_g, left_g, source, item_rows,
                         capture_id=meal_id)
