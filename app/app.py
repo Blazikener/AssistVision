@@ -896,6 +896,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             abort(404)
         shutil.rmtree(os.path.join(app.config["MEALS"], meal_id), ignore_errors=True)
         db().execute("DELETE FROM captures WHERE meal_id = ?", (meal_id,))
+        db().execute("DELETE FROM analyses WHERE meal_id = ?", (meal_id,))
         db().commit()
         return redirect(url_for("capture"))
 

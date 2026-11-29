@@ -297,8 +297,13 @@ def test_capture_analysis_auto_records_and_unrecords():
     originals = (food_id.available, food_id.identify, food_id.classify_regions,
                  plate_items.items_eaten, plate_items.plate_eaten, plate_items.view)
     food_id.available = lambda: True
-    food_id.identify = lambda _image, _names: [
-        {"name": "rice", "score": 0.9}, {"name": "dal", "score": 0.88}, {"name": "curd", "score": 0.86}]
+    identify_calls = []
+
+    def identify(_image, _names):
+        identify_calls.append(1)
+        return [{"name": "rice", "score": 0.9}, {"name": "dal", "score": 0.88}, {"name": "curd", "score": 0.86}]
+
+    food_id.identify = identify
     food_id.classify_regions = lambda _regions, _names: ["rice", "rice"]
     plate_items.items_eaten = lambda _served, _cleared, _k: [
         {"x": -0.02, "y": 0.0, "served_cm2": 10, "eaten_pct": 80, "method": "plate"},
@@ -354,6 +359,17 @@ def test_capture_analysis_auto_records_and_unrecords():
         with app.app_context():
             assert app.db().execute("SELECT COUNT(*) FROM meals WHERE capture_id = 'analysis-ok'").fetchone()[0] == 0
             assert app.db().execute("SELECT COUNT(*) FROM meal_items WHERE meal_id = ?", (recorded_id,)).fetchone()[0] == 0
+
+        calls_before_retake = len(identify_calls)
+        assert c.post("/capture/m/analysis-ok/delete").status_code == 302
+        with app.app_context():
+            assert app.db().execute("SELECT 1 FROM analyses WHERE meal_id = 'analysis-ok'").fetchone() is None
+        assert burst("analysis-ok", "served", 1).status_code == 201
+        assert len(identify_calls) == calls_before_retake + 1
+        assert burst("analysis-ok", "cleared", 1).status_code == 201
+        with app.app_context():
+            status = app.db().execute("SELECT status FROM analyses WHERE meal_id = 'analysis-ok'").fetchone()
+            assert status["status"] == "done"
 
         with app.app_context():
             app.db().execute(
