@@ -108,6 +108,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 g.db.execute("ALTER TABLE meals ADD COLUMN capture_id TEXT")
             except sqlite3.OperationalError:
                 pass
+            g.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS meals_capture ON meals(capture_id) "
+                         "WHERE capture_id IS NOT NULL")
         return g.db
 
     @app.teardown_appcontext
@@ -656,8 +658,11 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             label = served["label"] or ", ".join(food["name"].capitalize() for food in foods)
             meal_items = [{"name": item["name"].capitalize(), "protein_g": item["protein_g"],
                            "eaten_pct": item["eaten_pct"]} for item in final_items]
-            record_meal(served["resident_id"], served["created"][:16], label, 100, 100 - eaten_pct,
-                        "photo", meal_items, capture_id=meal_id)
+            try:
+                record_meal(served["resident_id"], served["created"][:16], label, 100, 100 - eaten_pct,
+                            "photo", meal_items, capture_id=meal_id)
+            except sqlite3.IntegrityError:
+                db().rollback()
 
     def analyse_locked(meal_id, phase, force=False):
         tools = analysis_tools()
@@ -862,7 +867,12 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         else:
             return "", 400
         item_rows = [{"name": name, "protein_g": 0, "eaten_pct": pct} for name in items]
-        record_meal(rid, served["created"][:16], label, served_g, left_g, source, item_rows, capture_id=meal_id)
+        try:
+            record_meal(rid, served["created"][:16], label, served_g, left_g, source, item_rows,
+                        capture_id=meal_id)
+        except sqlite3.IntegrityError:
+            db().rollback()
+            return "", 409
         return redirect(url_for("capture_detail", meal_id=meal_id))
 
     @app.post("/capture/m/<meal_id>/analyse")

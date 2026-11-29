@@ -4,6 +4,7 @@ import re
 import sys
 import tempfile
 import csv
+import sqlite3
 from io import BytesIO, StringIO
 from datetime import date
 
@@ -259,6 +260,13 @@ def test_capture_to_meal_recording():
                                  (meal["id"],)).fetchall()
         assert [(i["name"], i["protein_g"], i["eaten_pct"]) for i in items] == [
             ("Rice", 0, 60), ("Dal", 0, 60)]
+        try:
+            app.db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source, capture_id) "
+                             "VALUES (1, '2026-10-14T12:00', 'duplicate', 100, 50, 'photo', 'record-flow')")
+        except sqlite3.IntegrityError:
+            app.db().rollback()
+        else:
+            raise AssertionError("duplicate capture_id insert was accepted")
     [capture] = c.get("/api/captures").get_json()
     assert capture["recorded"] == 60
     assert c.post("/capture/m/record-flow/record", data={"eaten_pct": "60"}).status_code == 409
@@ -269,6 +277,14 @@ def test_capture_to_meal_recording():
     assert c.post("/capture/m/record-no-resident/record", data={"eaten_pct": "50"}).status_code == 400
     assert burst("record-no-clear", "served", 1).status_code == 201
     assert c.post("/capture/m/record-no-clear/record", data={"eaten_pct": "50"}).status_code == 409
+    with app.app_context():
+        app.db().execute(
+            "CREATE TRIGGER reject_manual_capture BEFORE INSERT ON meals WHEN NEW.capture_id = 'record-race' "
+            "BEGIN SELECT RAISE(ABORT, 'duplicate capture id'); END")
+        app.db().commit()
+    for phase in ("served", "cleared"):
+        assert burst("record-race", phase, 1).status_code == 201
+    assert c.post("/capture/m/record-race/record", data={"eaten_pct": "50"}).status_code == 409
     srv.shutdown()
 
 
@@ -338,6 +354,18 @@ def test_capture_analysis_auto_records_and_unrecords():
         with app.app_context():
             assert app.db().execute("SELECT COUNT(*) FROM meals WHERE capture_id = 'analysis-ok'").fetchone()[0] == 0
             assert app.db().execute("SELECT COUNT(*) FROM meal_items WHERE meal_id = ?", (recorded_id,)).fetchone()[0] == 0
+
+        with app.app_context():
+            app.db().execute(
+                "CREATE TRIGGER reject_auto_capture BEFORE INSERT ON meals WHEN NEW.capture_id = 'analysis-race' "
+                "BEGIN SELECT RAISE(ABORT, 'duplicate capture id'); END")
+            app.db().commit()
+        assert burst("analysis-race", "served", 1).status_code == 201
+        assert burst("analysis-race", "cleared", 1).status_code == 201
+        with app.app_context():
+            status = app.db().execute("SELECT status FROM analyses WHERE meal_id = 'analysis-race'").fetchone()
+            assert status["status"] == "done"
+            assert app.db().execute("SELECT 1 FROM meals WHERE capture_id = 'analysis-race'").fetchone() is None
     finally:
         (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_eaten,
          plate_items.plate_eaten, plate_items.view) = originals
