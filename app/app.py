@@ -818,7 +818,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         if not item_rows:
             return
         r = resident(meal["resident_id"])
-        low_intake_before = low_intake_alert(meals_of(r["id"])[0], r["low_pct"], r["streak"])
+        resident_meals, resident_rows = meals_of(r["id"])
+        prior_meals = [entry for entry, row in zip(resident_meals, resident_rows) if row["id"] != meal["id"]]
+        low_intake_before = low_intake_alert(prior_meals, r["low_pct"], r["streak"])
         current = analysis_data(meal_id) or {}
         names = [food["name"] for food in current.get("foods") or item_rows]
         save_analysis(meal_id, "analysing", foods=current.get("foods"), items=current.get("items"),
