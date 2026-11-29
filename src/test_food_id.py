@@ -41,6 +41,22 @@ def test_classify_regions_uses_best_name():
         food_id.scores = original
 
 
+def test_classify_regions_converts_bgr_to_rgb():
+    original = food_id.scores
+    seen = []
+    try:
+        def fake_scores(images, names):
+            seen.extend(images)
+            return np.array([[0.8, 0.2]])
+
+        food_id.scores = fake_scores
+        bgr = np.array([[[255, 0, 0]]], dtype=np.uint8)
+        assert food_id.classify_regions([bgr], ["blue", "red"]) == ["blue"]
+        assert isinstance(seen[0], Image.Image) and seen[0].getpixel((0, 0)) == (0, 0, 255)
+    finally:
+        food_id.scores = original
+
+
 def test_real_model():
     if os.environ.get("FOOD_ID_REAL") != "1":
         return
@@ -51,7 +67,8 @@ def test_real_model():
 
 
 if __name__ == "__main__":
-    tests = [test_crops_count, test_identify_threshold_top1_sort_and_cap, test_classify_regions_uses_best_name]
+    tests = [test_crops_count, test_identify_threshold_top1_sort_and_cap, test_classify_regions_uses_best_name,
+             test_classify_regions_converts_bgr_to_rgb]
     if os.environ.get("FOOD_ID_REAL") == "1":
         tests.append(test_real_model)
     for test in tests:

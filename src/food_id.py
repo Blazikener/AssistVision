@@ -82,6 +82,7 @@ def scores(images: list[Image.Image], names) -> np.ndarray:
     names = tuple(names)
     if not images or not names:
         return np.empty((len(images), len(names)), dtype=np.float32)
+    images = [image if isinstance(image, Image.Image) else _image(image) for image in images]
     model, processor = _load()
     import torch
     inputs = processor(images=images, return_tensors="pt")
@@ -130,5 +131,5 @@ def classify_regions(regions: list[Image.Image], names) -> list[str]:
     names = list(names)
     if not names:
         return []
-    region_scores = scores(regions, names)
+    region_scores = scores([_image(region) for region in regions], names)
     return [names[int(row.argmax())] for row in region_scores]

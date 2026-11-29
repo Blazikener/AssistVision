@@ -266,8 +266,9 @@ def test_capture_analysis_auto_records_and_unrecords():
     originals = (food_id.available, food_id.identify, food_id.classify_regions,
                  plate_items.items_eaten, plate_items.plate_eaten, plate_items.view)
     food_id.available = lambda: True
-    food_id.identify = lambda _image, _names: [{"name": "rice", "score": 0.9}, {"name": "dal", "score": 0.88}]
-    food_id.classify_regions = lambda _regions, names: names[:2]
+    food_id.identify = lambda _image, _names: [
+        {"name": "rice", "score": 0.9}, {"name": "dal", "score": 0.88}, {"name": "curd", "score": 0.86}]
+    food_id.classify_regions = lambda _regions, _names: ["rice", "rice"]
     plate_items.items_eaten = lambda _served, _cleared, _k: [
         {"x": -0.02, "y": 0.0, "served_cm2": 10, "eaten_pct": 80, "method": "plate"},
         {"x": 0.02, "y": 0.0, "served_cm2": 5, "eaten_pct": 40, "method": "plate"}]
@@ -288,21 +289,21 @@ def test_capture_analysis_auto_records_and_unrecords():
         assert burst("analysis-ok", "served").status_code == 201
         with app.app_context():
             a = app.db().execute("SELECT status, foods FROM analyses WHERE meal_id = 'analysis-ok'").fetchone()
-            assert a["status"] == "identified" and len(__import__("json").loads(a["foods"])) == 2
+            assert a["status"] == "identified" and len(__import__("json").loads(a["foods"])) == 3
         assert burst("analysis-ok", "cleared").status_code == 201
         with app.app_context():
             a = app.db().execute("SELECT * FROM analyses WHERE meal_id = 'analysis-ok'").fetchone()
             meal = app.db().execute("SELECT * FROM meals WHERE capture_id = 'analysis-ok'").fetchone()
             recorded_id = meal["id"]
             assert a["status"] == "done" and a["method"] == "plate"
-            assert abs(a["eaten_pct"] - (200 / 3)) < 0.1 and a["protein_g"] == 7.6
-            assert meal and meal["source"] == "photo" and meal["label"] == "Rice, Dal"
+            assert abs(a["eaten_pct"] - (200 / 3)) < 0.1 and abs(a["protein_g"] - 13.34) < 0.001
+            assert meal and meal["source"] == "photo" and meal["label"] == "Rice, Dal, Curd"
             items = app.db().execute("SELECT name, protein_g, eaten_pct FROM meal_items "
                                      "WHERE meal_id = ? ORDER BY id", (meal["id"],)).fetchall()
             assert [(i["name"], i["protein_g"], i["eaten_pct"]) for i in items] == [
-                ("Rice", 5, 80), ("Dal", 9, 40)]
+                ("Rice", 5, 66.7), ("Dal", 9, 66.7), ("Curd", 6, 66.7)]
         records = c.get("/api/records?source=photo").get_json()
-        assert any(m["capture_id"] == "analysis-ok" and len(m["items"]) == 2 for m in records["meals"])
+        assert any(m["capture_id"] == "analysis-ok" and len(m["items"]) == 3 for m in records["meals"])
         assert b"rice" in c.get("/capture/table").data
         assert c.get("/api/captures").get_json()[0]["analysis"]["status"] == "done"
 
@@ -313,8 +314,8 @@ def test_capture_analysis_auto_records_and_unrecords():
             assert status == "done"
             assert app.db().execute("SELECT 1 FROM meals WHERE capture_id = 'analysis-no-resident'").fetchone() is None
         detail = c.get("/capture/m/analysis-no-resident").data
-        assert b'name="label" value="Rice, Dal"' in detail
-        assert b'name="items" value="Rice, Dal"' in detail
+        assert b'name="label" value="Rice, Dal, Curd"' in detail
+        assert b'name="items" value="Rice, Dal, Curd"' in detail
         eaten_value = re.search(rb'name="eaten_pct"[^>]*value="([^"]*)"', detail).group(1)
         assert eaten_value
 

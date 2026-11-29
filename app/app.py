@@ -623,11 +623,12 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                         item["eaten"] += area * pct
                 total_area = sum(item["area"] for item in grouped.values())
                 if total_area:
-                    for name, item in grouped.items():
-                        pct = item["eaten"] / item["area"]
+                    eaten_pct = sum(item["eaten"] for item in grouped.values()) / total_area
+                    for name in names:
+                        item = grouped.get(name)
+                        pct = item["eaten"] / item["area"] if item else eaten_pct
                         final_items.append({"name": name, "eaten_pct": round(pct, 1),
                                             "protein_g": float(catalog.get(name.casefold(), 0))})
-                    eaten_pct = sum(item["eaten"] for item in grouped.values()) / total_area
                     method = clusters[0].get("method", "mat")
         if not final_items:
             result = plate_items.plate_eaten(served_image, cleared_image)
