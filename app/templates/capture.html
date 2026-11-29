@@ -109,7 +109,7 @@
         row.append(element("td", item.name));
         [[item.grams, " g"], [item.kcal, ""], [item.protein_g, " g"], [item.carbs_g, " g"], [item.fat_g, " g"]]
           .forEach(([value, unit]) => row.append(element("td", value == null ? "—" : value + unit, "num")));
-        const tag = element("td"); tag.append(element("span", quantity, "badge")); row.append(tag);
+        const tag = element("td"); tag.append(element("span", quantity, "tag")); row.append(tag);
         body.append(row);
       });
       const totalRow = element("tr", null, "muted");
