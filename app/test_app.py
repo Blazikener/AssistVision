@@ -86,9 +86,19 @@ def test_capture_page_and_glasses_proxy():
     assert c.get("/capture/glasses/status").get_json()["sensor"] == "OV3660"
     f = c.get("/capture/glasses/frame")
     assert f.status_code == 200 and f.mimetype == "image/jpeg" and f.data == JPEG
-    r = c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "served"})
+    r = c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "served",
+                                                "resident_id": 1, "label": "Rice, dal"})
     assert r.status_code == 201 and r.get_json()["meta"]["frames"] == 13 and len(r.get_json()["frames"]) == 13
     assert c.get(r.get_json()["frames"][0]).data == JPEG
+    assert c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "served"}).status_code == 409
+    assert c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "cleared"}).status_code == 201
+    [m] = c.get("/api/captures").get_json()
+    assert m["resident_id"] == 1 and m["cleared"]["resident_id"] == 1 and m["label"] == "Rice, dal"
+    assert m["served"]["frames"] == 13 and m["cleared"]["source"] == "glasses"
+    assert b"2026-10-14-lunch" in c.get("/capture").data and b"2026-10-14-lunch" in c.get("/capture/table").data
+    assert b"2026-10-14-lunch" in c.get("/r/1").data
+    page = c.get("/capture/m/2026-10-14-lunch")
+    assert page.status_code == 200 and page.data.count(b"/capture/meals/2026-10-14-lunch/") >= 26
     srv.shutdown()
 
 
@@ -116,6 +126,25 @@ def test_capture_webcam_upload():
     assert up("m2", "lunch").status_code == 400
     assert up("m2", "served", data=b"png").status_code == 400
     assert up("m2", "served", n=0).status_code == 400
+    assert up("m3", "served").status_code == 201
+    assert {m["meal_id"] for m in c.get("/api/captures").get_json()} == {"m1", "m3"}
+    assert c.get("/capture/m/nope").status_code == 404
+    assert c.post("/capture/m/m3/delete").status_code == 302
+    assert [m["meal_id"] for m in c.get("/api/captures").get_json()] == ["m1"]
+    assert not os.path.exists(os.path.join(_app.config["MEALS"], "m3"))
+
+
+def test_capture_index_picks_up_cli_bursts():
+    """Bursts saved by glasses_client.py (outside the app) appear in the table; deleted folders disappear."""
+    import shutil
+    import glasses_client as gc
+    app, c = make()
+    gc.save_meal_phase(app.config["MEALS"], "cli-meal", "served", {"burst_id": 4, "frames": 2, "firmware": "glasses-1.1"},
+                       [JPEG, JPEG])
+    [m] = c.get("/api/captures").get_json()
+    assert m["meal_id"] == "cli-meal" and m["served"]["frames"] == 2 and m["served"]["source"] == "glasses"
+    shutil.rmtree(os.path.join(app.config["MEALS"], "cli-meal"))
+    assert c.get("/api/captures").get_json() == []
 
 
 if __name__ == "__main__":

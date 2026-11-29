@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import json
 import random
 import re
+import shutil
 import sqlite3
 import urllib.error
 import sys
@@ -55,6 +57,9 @@ CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY, resident_id INTEGER N
   message TEXT NOT NULL, notified TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meal_items (id INTEGER PRIMARY KEY, meal_id INTEGER NOT NULL, name TEXT NOT NULL,
   protein_g REAL NOT NULL, eaten_pct REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS captures (id INTEGER PRIMARY KEY, meal_id TEXT NOT NULL, phase TEXT NOT NULL,
+  resident_id INTEGER, label TEXT, created TEXT NOT NULL, frames INTEGER NOT NULL, source TEXT NOT NULL,
+  framesize TEXT, sensor TEXT, folder TEXT NOT NULL, UNIQUE (meal_id, phase));
 """
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -183,7 +188,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         contacts = db().execute("SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,)).fetchall()
         alerts = db().execute("SELECT * FROM alerts WHERE resident_id = ? ORDER BY created DESC LIMIT 5", (rid,)).fetchall()
         return render_template("dashboard.html", s=s, r=r, today_meals=today_meals, contacts=contacts, alerts=alerts,
-                               today=now(), recent=list(reversed(s["meals"]))[:12])
+                               today=now(), recent=list(reversed(s["meals"]))[:12], captures=capture_rows(rid)[:10])
 
     @app.post("/r/<int:rid>/meals")
     def add_meal(rid):
@@ -242,12 +247,95 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             abort(make_response(jsonify(error="meal id: letters, digits, - and _ only (e.g. 2026-10-14-lunch)"), 400))
         if phase not in glasses_client.PHASES:
             abort(make_response(jsonify(error=f"phase must be one of {glasses_client.PHASES}"), 400))
-        return meal_id, phase
+        rid = f.get("resident_id")
+        rid = int(rid) if str(rid or "").isdigit() else None
+        if rid is not None and db().execute("SELECT 1 FROM residents WHERE id = ?", (rid,)).fetchone() is None:
+            abort(make_response(jsonify(error="unknown resident"), 400))
+        if phase == "cleared":
+            served = db().execute("SELECT resident_id FROM captures WHERE meal_id = ? AND phase = 'served'",
+                                  (meal_id,)).fetchone()
+            if served and rid is None:
+                rid = served["resident_id"]
+        return meal_id, phase, rid, str(f.get("label", "")).strip()[:200]
+
+    def capture_folder(meal_id, phase):
+        return os.path.abspath(os.path.join(app.config["MEALS"], meal_id, phase))
+
+    def store_capture(meta, rid, label, source):
+        """One row per saved burst; the JPEGs stay in data/meals/<meal_id>/<phase>/."""
+        folder = capture_folder(meta["meal_id"], meta["phase"])
+        db().execute("INSERT OR REPLACE INTO captures (meal_id, phase, resident_id, label, created, frames, source, "
+                     "framesize, sensor, folder) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (meta["meal_id"], meta["phase"], rid, label,
+                      datetime.fromisoformat(meta["time_utc"]).astimezone().strftime("%Y-%m-%dT%H:%M:%S"),
+                      meta["frames"], source, meta.get("framesize"), meta.get("sensor"), folder))
+        db().commit()
+
+    def sync_captures():
+        """Index bursts saved outside the app (glasses_client.py) and drop rows whose folder was deleted."""
+        root = app.config["MEALS"]
+        known = {(r["meal_id"], r["phase"]): r["folder"] for r in db().execute("SELECT * FROM captures")}
+        for (mid, ph), folder in known.items():
+            if not os.path.exists(os.path.join(folder, "meta.json")):
+                db().execute("DELETE FROM captures WHERE meal_id = ? AND phase = ?", (mid, ph))
+        for mid in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            for ph in glasses_client.PHASES:
+                mp = os.path.join(root, mid, ph, "meta.json")
+                if MEAL_ID.match(mid) and (mid, ph) not in known and os.path.exists(mp):
+                    try:
+                        with open(mp) as fh:
+                            meta = json.load(fh)
+                        store_capture(meta, None, "", "glasses" if meta.get("fw") != "browser-webcam" else "webcam")
+                    except (OSError, ValueError, KeyError):
+                        continue
+        db().commit()
+
+    def capture_rows(rid=None):
+        sync_captures()
+        q = ("SELECT c.*, r.name AS resident FROM captures c LEFT JOIN residents r ON r.id = c.resident_id"
+             + (" WHERE c.resident_id = ?" if rid else "") + " ORDER BY c.created DESC")
+        meals = {}
+        for c in db().execute(q, (rid,) if rid else ()):
+            m = meals.setdefault(c["meal_id"], {"meal_id": c["meal_id"], "resident": None, "resident_id": None,
+                                                "label": "", "created": c["created"]})
+            urls = frame_urls(c["meal_id"], c["phase"])
+            m[c["phase"]] = dict(c, thumb=urls[len(urls) // 2] if urls else None)
+            m["resident"] = m["resident"] or c["resident"]
+            m["resident_id"] = m["resident_id"] or c["resident_id"]
+            m["label"] = m["label"] or c["label"]
+        return sorted(meals.values(), key=lambda m: m["created"], reverse=True)
 
     @app.get("/capture")
     def capture():
-        return render_template("capture.html", today=now(), glasses=app.config["GLASSES"],
-                               burst_frames=13, burst_gap_ms=350)
+        residents = db().execute("SELECT id, name FROM residents ORDER BY name").fetchall()
+        return render_template("capture.html", today=now(), glasses=app.config["GLASSES"], residents=residents,
+                               burst_frames=13, burst_gap_ms=350, captures=capture_rows(),
+                               store=os.path.abspath(app.config["MEALS"]))
+
+    @app.get("/capture/table")
+    def capture_table():
+        return render_template("_captures.html", captures=capture_rows())
+
+    @app.get("/api/captures")
+    def api_captures():
+        return jsonify(capture_rows())
+
+    @app.get("/capture/m/<meal_id>")
+    def capture_detail(meal_id):
+        m = next((x for x in capture_rows() if x["meal_id"] == meal_id), None)
+        if m is None:
+            abort(404)
+        frames = {ph: frame_urls(meal_id, ph) for ph in glasses_client.PHASES}
+        return render_template("capture_detail.html", today=now(), m=m, frames=frames)
+
+    @app.post("/capture/m/<meal_id>/delete")
+    def capture_delete(meal_id):
+        if not MEAL_ID.match(meal_id):
+            abort(404)
+        shutil.rmtree(os.path.join(app.config["MEALS"], meal_id), ignore_errors=True)
+        db().execute("DELETE FROM captures WHERE meal_id = ?", (meal_id,))
+        db().commit()
+        return redirect(url_for("capture"))
 
     @app.post("/capture/settings")
     def capture_settings():
@@ -274,18 +362,20 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.post("/capture/glasses/burst")
     def glasses_burst():
-        meal_id, phase = burst_target()
+        meal_id, phase, rid, label = burst_target()
         try:
+            glasses_client.check_meal_phase(app.config["MEALS"], meal_id, phase)
             st, frames = glasses_client.take_burst(glasses_base())
             meta = glasses_client.save_meal_phase(app.config["MEALS"], meal_id, phase, st, frames)
         except GLASSES_ERRORS as e:
             return jsonify(error=str(e)), 409 if isinstance(e, glasses_client.GlassesError) else 502
-        return jsonify(meta=meta, frames=frame_urls(meal_id, phase)), 201
+        store_capture(meta, rid, label, "glasses")
+        return jsonify(meta=meta, frames=frame_urls(meal_id, phase), folder=capture_folder(meal_id, phase)), 201
 
     @app.post("/capture/upload")
     def capture_upload():
         """Burst taken in the browser (webcam): JPEG files in the `frames` field."""
-        meal_id, phase = burst_target()
+        meal_id, phase, rid, label = burst_target()
         frames = [f.read() for f in request.files.getlist("frames")]
         if not frames:
             return jsonify(error="no frames received"), 400
@@ -297,7 +387,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             meta = glasses_client.save_meal_phase(app.config["MEALS"], meal_id, phase, st, frames)
         except glasses_client.GlassesError as e:
             return jsonify(error=str(e)), 409
-        return jsonify(meta=meta, frames=frame_urls(meal_id, phase)), 201
+        store_capture(meta, rid, label, "webcam")
+        return jsonify(meta=meta, frames=frame_urls(meal_id, phase), folder=capture_folder(meal_id, phase)), 201
 
     @app.get("/capture/meals/<meal_id>/<phase>/<name>")
     def meal_frame(meal_id, phase, name):
@@ -311,11 +402,17 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.template_filter("hm")
     def hm(v):
-        return datetime.fromisoformat(v).strftime("%-I:%M %p")
+        t = datetime.fromisoformat(v)  # no "%-I": Windows strftime rejects it
+        return f"{t.hour % 12 or 12}:{t:%M %p}"
 
     @app.template_filter("dshort")
     def dshort(v):
-        return date.fromisoformat(v[:10]).strftime("%a %-d")
+        d = date.fromisoformat(v[:10])
+        return f"{d:%a} {d.day}"
+
+    @app.template_filter("dlong")
+    def dlong(d):
+        return f"{d:%A}, {d.day} {d:%B %Y}"
 
     app.jinja_env.globals.update(LOW_MEAL_PCT=LOW_MEAL_PCT, LOW_STREAK=LOW_STREAK)
     app.record_meal = record_meal
@@ -348,6 +445,7 @@ def seed(app: Flask, today: date, days: int = 14):
                   ("Abdul Kareem", 84, "Recovering from a fall, on new medication since last week.", True,
                    [("Imran (son)", "family", "+971 5x xxx xx48"), ("Dr. S. Varadharajan", "doctor", "Family physician")])]
         d.execute("DELETE FROM meal_items")
+        d.execute("UPDATE captures SET resident_id = NULL")
         for (name, age, notes, declining, contacts), kg in zip(people, (46, 58)):
             rid = d.execute("INSERT INTO residents (name, age, notes, weight_kg) VALUES (?,?,?,?)",
                             (name, age, notes, kg)).lastrowid

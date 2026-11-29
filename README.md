@@ -98,7 +98,11 @@ threshold set per person) and a printable weekly report.
 **Live camera feed:** open http://localhost:5000/capture (the "Capture" link at the top).
 It shows the camera glasses' live view (pulled from the glasses' `/capture` endpoint
 through the app) or, on the second tab, this computer's webcam, and saves each
-13-frame served/cleared burst to `data/meals/<meal id>/<phase>/`. The webcam only works
+13-frame served/cleared burst to `data/meals/<meal id>/<phase>/`. Each burst also gets a
+row in the `captures` table of the app's SQLite database (`app/care.db`: meal id, phase,
+resident, what was served, time, frame count, source, folder); the "Saved captures" table
+on the same page lists them, and each meal has a page with all its frames. Bursts saved
+with `src/glasses_client.py` are picked up automatically. The webcam only works
 when the page is opened as `http://localhost:5000` (or over HTTPS); browsers block
 cameras on plain-HTTP LAN addresses. The glasses address can also be changed on the page.
 

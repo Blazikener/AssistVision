@@ -43,6 +43,9 @@
   <h3>Alert history</h3>
   {% if alerts %}<table class="list"><tbody>{% for a in alerts %}<tr><td class="nowrap">{{ a.created|dshort }}</td><td>{{ a.message }}<div class="muted">Recorded for: {{ a.notified }}</div></td></tr>{% endfor %}</tbody></table>
   {% else %}<p class="muted">No alerts yet.</p>{% endif %}
+  <h3>Plate photos</h3>
+  {% if captures %}<table class="list"><tbody>{% for m in captures %}<tr><td><a href="{{ url_for('capture_detail', meal_id=m.meal_id) }}">{{ m.meal_id }}</a>{% if m.label %}<div class="muted">{{ m.label }}</div>{% endif %}</td><td class="muted">{{ 'served + cleared' if m.cleared else 'served only' }}</td></tr>{% endfor %}</tbody></table>
+  {% else %}<p class="muted">No photos yet. <a href="{{ url_for('capture') }}">Capture a plate</a>.</p>{% endif %}
   <h3>Log a meal by hand</h3>
   <form method="post" action="{{ url_for('add_meal', rid=r.id) }}" class="form">
     <input name="label" placeholder="Meal, e.g. rice and dal" required>

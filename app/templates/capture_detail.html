@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}{{ m.meal_id }} · AssistVision Care{% endblock %}
+{% block body %}
+<a class="back" href="{{ url_for('capture') }}">← All captures</a>
+<div class="row head">
+  <div><h1>{{ m.meal_id }}</h1>
+    <p class="muted">{% if m.resident %}<a href="{{ url_for('dashboard', rid=m.resident_id) }}">{{ m.resident }}</a>{% else %}No resident{% endif %}{% if m.label %} · {{ m.label }}{% endif %}</p></div>
+  <form method="post" action="{{ url_for('capture_delete', meal_id=m.meal_id) }}" onsubmit="return confirm('Delete both bursts of {{ m.meal_id }} from this computer?')">
+    <button class="btn danger">Delete</button></form>
+</div>
+{% for ph in ('served', 'cleared') %}{% set c = m[ph] %}
+<h3>{{ ph|capitalize }}</h3>
+{% if c %}
+<p class="muted">{{ c.created|hm }}, {{ c.created|dshort }} · {{ c.frames }} frames · {{ c.source }}{% if c.sensor %} · {{ c.sensor }}{% endif %}{% if c.framesize %} · {{ c.framesize }}{% endif %}<br>
+Stored in <code>{{ c.folder }}</code></p>
+<div class="thumbs">{% for u in frames[ph] %}<a href="{{ u }}" target="_blank"><img src="{{ u }}" alt="{{ ph }} frame {{ loop.index0 }}"></a>{% endfor %}</div>
+{% else %}<p class="muted">Not taken yet. <a href="{{ url_for('capture') }}?meal_id={{ m.meal_id }}&phase={{ ph }}">Take the {{ ph }} burst</a>.</p>{% endif %}
+{% endfor %}
+{% endblock %}

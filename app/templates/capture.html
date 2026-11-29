@@ -28,6 +28,8 @@
       <label>Camera <select id="webcamSelect"></select></label>
     </div>
     <label>Meal id <input id="mealId"></label>
+    <label>Resident <select id="resident"><option value="">–</option>{% for r in residents %}<option value="{{ r.id }}">{{ r.name }}</option>{% endfor %}</select></label>
+    <label>What was served (optional) <input id="label" placeholder="e.g. rice, dal, beans"></label>
     <div class="phase">
       <label><input type="radio" name="phase" value="served" checked> Served</label>
       <label><input type="radio" name="phase" value="cleared"> Cleared</label>
@@ -36,6 +38,9 @@
     <p class="muted small" id="burstMsg"></p>
   </section>
 </div>
+<h3>Saved captures</h3>
+<p class="muted">Stored on this computer: photos in <code>{{ store }}</code>, one row per burst in the app database.</p>
+<div id="captures">{% include "_captures.html" %}</div>
 {% endblock %}
 {% block scripts %}
 <script>
@@ -47,8 +52,10 @@
 
   const say = (text, err) => { msg.textContent = text || ""; msg.classList.toggle("err", !!err); };
   const d = new Date(), hour = d.getHours(), pad = n => String(n).padStart(2, "0");
-  $("mealId").value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-` +
+  const qs = new URLSearchParams(location.search);
+  $("mealId").value = qs.get("meal_id") || `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-` +
     (hour < 11 ? "breakfast" : hour < 16 ? "lunch" : "dinner");
+  if (qs.get("phase")) document.querySelector(`input[value=${qs.get("phase")}]`).checked = true;
 
   // Glasses: poll one JPEG at a time through the app (/capture/glasses/frame).
   function nextGlassesFrame() {
@@ -120,6 +127,7 @@
 
   $("burstBtn").onclick = async () => {
     const phase = document.querySelector("input[name=phase]:checked").value, meal_id = $("mealId").value.trim();
+    const resident_id = $("resident").value, label = $("label").value.trim();
     const out = $("burstMsg"), btn = $("burstBtn");
     btn.disabled = busy = true; $("thumbs").innerHTML = "";
     try {
@@ -127,11 +135,11 @@
       if (src === "glasses") {
         out.textContent = "Burst running on the glasses: turn slowly across the plate…";
         r = await fetch("{{ url_for('glasses_burst') }}", {method: "POST", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({meal_id, phase})});
+          body: JSON.stringify({meal_id, phase, resident_id, label})});
       } else {
         if (!stream || !video.videoWidth) throw new Error("camera is not running");
         const fd = new FormData();
-        fd.append("meal_id", meal_id); fd.append("phase", phase); fd.append("framesize", video.videoWidth + "x" + video.videoHeight);
+        fd.append("meal_id", meal_id); fd.append("phase", phase); fd.append("resident_id", resident_id); fd.append("label", label); fd.append("framesize", video.videoWidth + "x" + video.videoHeight);
         for (let i = 0; i < FRAMES; i++) {
           out.textContent = `Frame ${i + 1}/${FRAMES}: move slowly across the plate…`;
           fd.append("frames", await grab(), `frame_${String(i).padStart(2, "0")}.jpg`);
@@ -142,10 +150,11 @@
       }
       const j = await r.json();
       if (!r.ok) throw new Error(j.error);
-      out.textContent = `Saved ${j.meta.frames} frames to data/meals/${meal_id}/${phase}/` +
+      out.textContent = `Saved ${j.meta.frames} frames to ${j.folder}` +
         (phase === "served" ? ". Take the cleared burst after the meal." : ".");
       $("thumbs").innerHTML = j.frames.map(u => `<img src="${u}" alt="">`).join("");
       if (phase === "served") document.querySelector("input[value=cleared]").checked = true;
+      $("captures").innerHTML = await (await fetch("{{ url_for('capture_table') }}")).text();
     } catch (e) { out.textContent = "Burst failed: " + e.message; }
     btn.disabled = busy = false;
   };
