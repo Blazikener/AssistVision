@@ -83,3 +83,5 @@ footer{max-width:1040px;margin:0 auto;padding:0 24px 32px;font-size:13px}
 .pager{display:flex;gap:16px;justify-content:center;margin:12px 0}.pager a{color:var(--accent)}
 .foods{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.food{font-size:13px;padding:3px 10px;border-radius:999px;background:var(--accent2);color:var(--accent)}
 @media (max-width:760px){.tiles{grid-template-columns:repeat(3,1fr)}}
+.filters input[name=q]{width:170px}.filters .btn{padding:8px 14px}
+.alert a,.list a{color:var(--accent)}
