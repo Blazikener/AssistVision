@@ -53,8 +53,13 @@
   const say = (text, err) => { msg.textContent = text || ""; msg.classList.toggle("err", !!err); };
   const d = new Date(), hour = d.getHours(), pad = n => String(n).padStart(2, "0");
   const qs = new URLSearchParams(location.search);
-  $("mealId").value = qs.get("meal_id") || `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-` +
-    (hour < 11 ? "breakfast" : hour < 16 ? "lunch" : "dinner");
+  // Default id: date-meal-resident, so two residents' plates at the same meal don't collide.
+  const defaultId = () => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-` +
+    (hour < 11 ? "breakfast" : hour < 16 ? "lunch" : "dinner") + ($("resident").value ? "-r" + $("resident").value : "");
+  let autoId = !qs.get("meal_id");
+  $("mealId").value = qs.get("meal_id") || defaultId();
+  $("mealId").oninput = () => { autoId = false; };
+  $("resident").onchange = () => { if (autoId) $("mealId").value = defaultId(); };
   if (qs.get("phase")) document.querySelector(`input[value=${qs.get("phase")}]`).checked = true;
 
   // Glasses: poll one JPEG at a time through the app (/capture/glasses/frame).
