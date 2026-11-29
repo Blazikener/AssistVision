@@ -476,6 +476,57 @@ def test_capture_analysis_uses_typical_serving_when_clustering_fails():
         food_id.available, food_id.identify, plate_items.items_on_plate = originals
 
 
+def test_leftovers_uses_grams_weighted_intake():
+    import cv2
+    import numpy as np
+    import food_id
+    import plate_items
+
+    originals = (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_on_plate,
+                 plate_items.items_eaten, plate_items.view)
+    foods = {food["name"]: food for food in load_foods(os.path.join(
+        os.path.dirname(__file__), "..", "data", "foods.csv"))}
+    assert foods["rice"]["g_per_cm2"] != foods["dal"]["g_per_cm2"]
+    food_id.available = lambda: True
+    food_id.identify = lambda _image, _names: [
+        {"name": "rice", "score": 0.9}, {"name": "dal", "score": 0.88}]
+    food_id.classify_regions = lambda _regions, _names: ["rice", "dal"]
+    plate_items.items_on_plate = lambda _image, _k: [
+        {"x": -0.02, "y": 0, "area_cm2": 10, "method": "mat"},
+        {"x": 0.02, "y": 0, "area_cm2": 10, "method": "mat"}]
+    plate_items.items_eaten = lambda _served, _cleared, _k: [
+        {"x": -0.02, "y": 0, "served_cm2": 10, "eaten_pct": 0, "method": "mat"},
+        {"x": 0.02, "y": 0, "served_cm2": 10, "eaten_pct": 100, "method": "mat"}]
+    plate_items.view = lambda _image: (np.full((300, 300, 3), 100, np.uint8), "mat")
+    app, c = make(analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+
+    def burst(phase):
+        return c.post("/capture/upload", content_type="multipart/form-data", data={
+            "meal_id": "weighted-left", "phase": phase, "resident_id": "1",
+            "frames": [(BytesIO(jpeg), f"{phase}-{index}.jpg") for index in range(3)]})
+
+    try:
+        assert burst("served").status_code == 201
+        assert burst("cleared").status_code == 201
+        expected_grams = {
+            name: nutrition(foods[name], 10 * foods[name]["g_per_cm2"])["grams"] for name in ("rice", "dal")}
+        expected_served = sum(expected_grams.values())
+        expected_left = expected_grams["rice"]
+        expected_eaten_pct = 100 * (1 - expected_left / expected_served)
+        with app.app_context():
+            meal = app.db().execute("SELECT served_g, left_g FROM meals WHERE capture_id = 'weighted-left'").fetchone()
+            analysis = app.db().execute("SELECT eaten_pct, items FROM analyses WHERE meal_id = 'weighted-left'").fetchone()
+            assert meal["served_g"] == expected_served
+            assert meal["left_g"] == expected_left
+            assert abs(analysis["eaten_pct"] - expected_eaten_pct) < 1e-9
+    finally:
+        (food_id.available, food_id.identify, food_id.classify_regions,
+         plate_items.items_on_plate, plate_items.items_eaten, plate_items.view) = originals
+
+
 def test_three_served_captures_are_dashboard_entries():
     import cv2
     import food_id

@@ -829,8 +829,13 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             item["eaten_pct"] = round(eaten_by_name.get(row["name"].casefold(), eaten_pct), 1)
             items.append({key: item[key] for key in
                           ("name", "grams", "kcal", "protein_g", "carbs_g", "fat_g", "quantity", "eaten_pct")})
+        if meal["served_g"] > 0 and all(item["grams"] is not None for item in items):
+            left_g = sum(float(item["grams"]) * (1 - item["eaten_pct"] / 100) for item in items)
+            eaten_pct = 100 * (1 - left_g / meal["served_g"])
+        else:
+            left_g = meal["served_g"] * (1 - eaten_pct / 100)
         db().execute("UPDATE meals SET left_g = ? WHERE id = ?",
-                     (meal["served_g"] * (1 - eaten_pct / 100), meal["id"]))
+                     (left_g, meal["id"]))
         for item in items:
             db().execute("UPDATE meal_items SET eaten_pct = ? WHERE meal_id = ? AND lower(name) = lower(?)",
                          (item["eaten_pct"], meal["id"], item["name"]))
@@ -842,6 +847,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                       method=method, eaten_pct=eaten_pct, protein_g=current.get("protein_g"),
                       kcal=current.get("kcal"), carbs_g=current.get("carbs_g"), fat_g=current.get("fat_g"),
                       grams=current.get("grams"))
+        return eaten_pct
 
     def analyse_locked(meal_id, phase, force=False):
         tools = analysis_tools()
