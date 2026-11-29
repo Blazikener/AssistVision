@@ -496,8 +496,17 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                day_data=dashboard_data(rid, selected))
 
     def dashboard_data(rid, selected):
-        def totals(items, field):
-            values = [float(item[field]) for item in items if item.get(field) is not None]
+        def totals(items, field, eaten=False):
+            values = []
+            for item in items:
+                if item.get(field) is None:
+                    continue
+                value = float(item[field])
+                if eaten:
+                    if item.get("eaten_pct") is None:
+                        continue
+                    value *= float(item["eaten_pct"]) / 100
+                values.append(value)
             return (round(sum(values)) if field == "kcal" else round(sum(values), 1)) if values else None
 
         captures = {capture["meal_id"]: capture for capture in capture_rows(rid)}
@@ -533,8 +542,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         served = sum(meal["served_g"] for meal in day_measured)
         eaten = sum(meal["served_g"] - meal["left_g"] for meal in day_measured)
         totals_day = {"entries": len(day_meals), "grams": sum(meal["served_g"] for meal in day_meals),
-                      "kcal": totals(all_items, "kcal"), "protein_g": totals(all_items, "protein_g"),
-                      "carbs_g": totals(all_items, "carbs_g"), "fat_g": totals(all_items, "fat_g"),
+                      "kcal": totals(all_items, "kcal", eaten=True),
+                      "protein_g": totals(all_items, "protein_g", eaten=True),
+                      "carbs_g": totals(all_items, "carbs_g", eaten=True),
+                      "fat_g": totals(all_items, "fat_g", eaten=True),
                       "eaten_pct": 100 * eaten / served if day_measured and served else None}
         first_day = selected - timedelta(days=6)
         recent = meals_for(first_day, selected)
@@ -547,8 +558,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             total_eaten = sum(meal["served_g"] - meal["left_g"] for meal in measured_entries)
             item_rows = [item for meal in entries for item in meal["items"]]
             week.append({"day": day.isoformat(), "entries": len(entries),
-                         "kcal": totals(item_rows, "kcal"), "protein_g": totals(item_rows, "protein_g"),
-                         "carbs_g": totals(item_rows, "carbs_g"), "fat_g": totals(item_rows, "fat_g"),
+                         "kcal": totals(item_rows, "kcal", eaten=True),
+                         "protein_g": totals(item_rows, "protein_g", eaten=True),
+                         "carbs_g": totals(item_rows, "carbs_g", eaten=True),
+                         "fat_g": totals(item_rows, "fat_g", eaten=True),
                          "eaten_pct": 100 * total_eaten / total_served if measured_entries and total_served else None})
         contacts = [dict(row) for row in db().execute(
             "SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,))]

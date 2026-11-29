@@ -602,6 +602,21 @@ def test_dashboard_eaten_percent_excludes_unmeasured_camera_meals():
         rb'<tr><td>[^<]*</td><td class="num">1</td>(?:<td class="num">–</td>){5}</tr>', fragment)
 
 
+def test_dashboard_nutrition_totals_are_eaten_weighted():
+    app, c = make(seeded=False)
+    with app.app_context():
+        rid = app.db().execute("INSERT INTO residents (name) VALUES ('Nutrition dashboard')").lastrowid
+        app.record_meal(rid, "2026-10-14T12:00", "Rice", 100, 50, "manual", items=[{
+            "name": "Rice", "grams": 100, "kcal": 100, "protein_g": 10, "carbs_g": 20, "fat_g": 5,
+            "quantity": "serving", "eaten_pct": 50}])
+
+    fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
+    assert b'<div class="big">50</div><div class="muted">kcal eaten</div>' in fragment
+    assert b"<caption>Nutrition eaten</caption>" in fragment
+    assert re.search(rb'<tr><td>[^<]*</td><td class="num">1</td><td class="num">50</td>', fragment)
+    assert re.search(rb'<tr class="total">.*?<th class="num">100</th>', fragment, re.S)
+
+
 def test_three_served_captures_are_dashboard_entries():
     import cv2
     import food_id
