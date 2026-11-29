@@ -29,7 +29,7 @@
 </section>
 <section>
   <h3>Delete person</h3>
-  <form method="post" action="{{ url_for('resident_delete', rid=r.id) }}" onsubmit="return confirm('Delete {{ r.name }} and their meal records?')">
+  <form method="post" action="{{ url_for('resident_delete', rid=r.id) }}" onsubmit='return confirm({{ ("Delete " ~ r.name ~ " and their meal records?")|tojson }})'>
     <button class="btn danger">Delete person</button>
   </form>
 </section>

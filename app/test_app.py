@@ -224,6 +224,14 @@ def test_empty_app_demo_and_resident_management():
         assert d.execute("SELECT resident_id FROM captures WHERE meal_id = 'resident-cap'").fetchone()[0] is None
 
 
+def test_resident_delete_confirmation_escapes_name():
+    _app, c = make(seeded=False)
+    assert c.post("/residents", data={"name": "');alert(1);//"}).status_code == 302
+    page = c.get("/r/1/edit").data
+    assert b"');alert(1)" not in page
+    assert b"\\u0027);alert(1);//" in page
+
+
 def test_capture_to_meal_recording():
     srv, base = serve(Fake(frames=13))
     app, c = make(glasses=base)
