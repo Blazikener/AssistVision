@@ -5,11 +5,13 @@ import sys
 import tempfile
 import csv
 import sqlite3
+import threading
 from io import BytesIO, StringIO
 from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+import app as app_module
 from app import create_app, seed
 from test_glasses_client import JPEG, Fake, serve
 
@@ -395,6 +397,95 @@ def test_capture_analysis_auto_records_and_unrecords():
     finally:
         (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_eaten,
          plate_items.plate_eaten, plate_items.view) = originals
+
+
+def test_thread_analysis_queues_phases_and_deduplicates():
+    import cv2
+    import food_id
+    import numpy as np
+    import plate_items
+
+    originals = food_id.available, food_id.identify, plate_items.plate_eaten
+    original_thread = app_module.threading.Thread
+    served_identify_started, release_served_identify = threading.Event(), threading.Event()
+    reidentify_started, release_reidentify = threading.Event(), threading.Event()
+    calls, calls_lock, threads = [], threading.Lock(), []
+
+    def identify(_image, _names):
+        with calls_lock:
+            calls.append(len(calls) + 1)
+            call_number = len(calls)
+        if call_number == 1:
+            served_identify_started.set()
+            if not release_served_identify.wait(10):
+                raise TimeoutError("served identify timed out")
+        elif call_number == 2:
+            reidentify_started.set()
+            if not release_reidentify.wait(10):
+                raise TimeoutError("reanalysis identify timed out")
+        return [{"name": "rice", "score": 0.9}]
+
+    food_id.available = lambda: True
+    food_id.identify = identify
+    plate_items.plate_eaten = lambda *_: {
+        "method": "plate", "eaten_pct": 50, "served_cm2": 10, "left_cm2": 5, "eaten_area_pct": 50}
+    app, c = make(analyse="thread")
+
+    def tracked_thread(*args, **kwargs):
+        thread = original_thread(*args, **kwargs)
+        threads.append(thread)
+        return thread
+
+    app_module.threading.Thread = tracked_thread
+
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+
+    def burst(phase):
+        return c.post("/capture/upload", content_type="multipart/form-data", data={
+            "meal_id": "thread-pending", "phase": phase, "resident_id": "1",
+            "frames": [(BytesIO(jpeg), f"{i}.jpg") for i in range(3)]})
+
+    try:
+        assert burst("served").status_code == 201
+        assert served_identify_started.wait(5)
+        assert len(threads) == 1
+        assert burst("cleared").status_code == 201
+        assert len(threads) == 2
+
+        release_served_identify.set()
+        for thread in tuple(threads):
+            thread.join(10)
+            assert not thread.is_alive()
+        with app.app_context():
+            analysis = app.db().execute(
+                "SELECT status FROM analyses WHERE meal_id = 'thread-pending'").fetchone()
+            meal = app.db().execute(
+                "SELECT source FROM meals WHERE capture_id = 'thread-pending'").fetchone()
+            assert analysis and analysis["status"] == "done"
+            assert meal and meal["source"] == "photo"
+
+        assert c.post("/capture/m/thread-pending/analyse").status_code == 302
+        assert reidentify_started.wait(5)
+        assert len(threads) == 3
+        assert c.post("/capture/m/thread-pending/analyse").status_code == 302
+        assert len(threads) == 3
+        release_reidentify.set()
+        threads[-1].join(10)
+        assert not threads[-1].is_alive()
+        assert len(calls) == 2
+        with app.app_context():
+            analysis = app.db().execute(
+                "SELECT status FROM analyses WHERE meal_id = 'thread-pending'").fetchone()
+            assert analysis and analysis["status"] == "done"
+    finally:
+        release_served_identify.set()
+        release_reidentify.set()
+        for thread in tuple(threads):
+            thread.join(10)
+        app_module.threading.Thread = original_thread
+        food_id.available, food_id.identify, plate_items.plate_eaten = originals
 
 
 def test_capture_analysis_error_and_unavailable():

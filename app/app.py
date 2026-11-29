@@ -543,6 +543,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         db().commit()
 
     analysis_locks, analysis_locks_lock = {}, threading.Lock()
+    pending_analyses, pending_analyses_lock = set(), threading.Lock()
     unavailable_message = "install requirements-food.txt to identify food"
 
     def analysis_lock(meal_id):
@@ -733,15 +734,25 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 app.logger.exception("Could not save food analysis error for capture %s", meal_id)
 
     def start_analysis_thread(meal_id, target, *args):
-        if analysis_lock(meal_id).locked():
-            return
+        key = (meal_id, target.__name__, args)
+        with pending_analyses_lock:
+            if key in pending_analyses:
+                return
+            pending_analyses.add(key)
 
         def run():
-            with app.app_context():
-                target(meal_id, *args)
+            try:
+                with app.app_context():
+                    target(meal_id, *args)
+            finally:
+                with pending_analyses_lock:
+                    pending_analyses.discard(key)
+
         try:
             threading.Thread(target=run, daemon=True).start()
         except Exception as error:
+            with pending_analyses_lock:
+                pending_analyses.discard(key)
             app.logger.exception("Could not start food analysis for capture %s", meal_id)
             try:
                 save_analysis_error(meal_id, error)
