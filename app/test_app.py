@@ -599,7 +599,8 @@ def test_dashboard_eaten_percent_excludes_unmeasured_camera_meals():
     fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
     assert b'<div class="muted">eaten</div>' not in fragment
     assert re.search(
-        rb'<tr><td>[^<]*</td><td class="num">1</td>(?:<td class="num">–</td>){5}</tr>', fragment)
+        rb'<tr><td>[^<]*</td>\s*<td class="num">1</td>\s*'
+        rb'(?:<td class="num">\xe2\x80\x93</td>\s*){5}</tr>', fragment)
 
 
 def test_dashboard_nutrition_totals_are_eaten_weighted():
@@ -613,7 +614,7 @@ def test_dashboard_nutrition_totals_are_eaten_weighted():
     fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
     assert b'<div class="big">50</div><div class="muted">kcal eaten</div>' in fragment
     assert b"<caption>Nutrition eaten</caption>" in fragment
-    assert re.search(rb'<tr><td>[^<]*</td><td class="num">1</td><td class="num">50</td>', fragment)
+    assert re.search(rb'<tr><td>[^<]*</td>\s*<td class="num">1</td>\s*<td class="num">50</td>', fragment)
     assert re.search(rb'<tr class="total">.*?<th class="num">100</th>', fragment, re.S)
 
 
