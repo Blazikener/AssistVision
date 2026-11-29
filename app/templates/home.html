@@ -12,5 +12,10 @@
     {% else %}<div class="badge ok">No alerts</div>{% endif %}
   </a>
 {% endfor %}
+{% if not cards %}
+  <p class="muted">No one added yet. <a href="{{ url_for('resident_new') }}">Add a person</a>.</p>
+  <form method="post" action="{{ url_for('load_demo') }}"><button class="btn">Load demo residents</button></form>
+{% endif %}
+  <a class="card" href="{{ url_for('resident_new') }}"><h2>+ Add a person</h2></a>
 </div>
 {% endblock %}

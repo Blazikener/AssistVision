@@ -2,6 +2,8 @@
 import os
 import sys
 import tempfile
+import csv
+from io import BytesIO, StringIO
 from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -12,10 +14,11 @@ from test_glasses_client import JPEG, Fake, serve
 TODAY = date(2026, 10, 14)
 
 
-def make(glasses=None):
+def make(glasses=None, seeded=True):
     d = tempfile.mkdtemp()
     app = create_app(os.path.join(d, "t.db"), today=TODAY, meals_root=os.path.join(d, "meals"), glasses=glasses)
-    seed(app, TODAY)
+    if seeded:
+        seed(app, TODAY)
     return app, app.test_client()
 
 
@@ -146,6 +149,110 @@ def test_capture_index_picks_up_cli_bursts():
     assert m["meal_id"] == "cli-meal" and m["served"]["frames"] == 2 and m["served"]["source"] == "glasses"
     shutil.rmtree(os.path.join(app.config["MEALS"], "cli-meal"))
     assert c.get("/api/captures").get_json() == []
+
+
+def test_records_api_and_csv_exports():
+    app, c = make()
+    records = c.get("/api/records").get_json()
+    assert records["tiles"]["meals_total"] == 82 and records["total"] == 82
+    assert records["filters"]["page"] == 1 and records["per_page"] == 50
+    assert c.get("/api/records?resident=1").get_json()["total"] == 41
+    q = c.get("/api/records?q=rAgI%20pOrRiDgE").get_json()
+    assert 0 < q["total"] < 82
+    assert len(c.get("/api/records?page=2").get_json()["meals"]) == 32
+    assert len(c.get("/api/records?page=0").get_json()["meals"]) == 50
+
+    meals_csv = c.get("/records/meals.csv")
+    rows = list(csv.reader(StringIO(meals_csv.get_data(as_text=True))))
+    assert meals_csv.mimetype == "text/csv" and len(rows) == 83
+    assert rows[0] == ["id", "served_at", "resident", "label", "served_g", "left_g", "eaten_pct", "source",
+                       "capture_id", "items"]
+    cap = c.post("/capture/upload", content_type="multipart/form-data", data={
+        "meal_id": "csv-cap", "phase": "served", "resident_id": "1",
+        "frames": [(BytesIO(JPEG), "f.jpg")]})
+    assert cap.status_code == 201
+    captures_csv = c.get("/records/captures.csv")
+    cap_rows = list(csv.reader(StringIO(captures_csv.get_data(as_text=True))))
+    assert captures_csv.mimetype == "text/csv" and len(cap_rows) == 2
+    assert cap_rows[0] == ["meal_id", "phase", "resident", "label", "created", "frames", "source", "framesize",
+                           "sensor", "folder"]
+
+
+def test_empty_app_demo_and_resident_management():
+    app, c = make(seeded=False)
+    assert c.get("/").status_code == 200
+    assert b"No one added yet." in c.get("/").data and b"Load demo residents" in c.get("/").data
+    assert c.post("/demo").status_code == 302
+    assert len(c.get("/api/records").get_json()["residents"]) == 2
+    assert c.post("/demo").status_code == 409
+
+    app, c = make(seeded=False)
+    assert c.get("/residents/new").status_code == 200
+    assert c.post("/residents", data={"name": "  "}).status_code == 400
+    created = c.post("/residents", data={"name": "Test Person", "age": "70", "weight_kg": "62.5",
+                                         "notes": "Care notes", "low_pct": "150", "streak": "0"})
+    assert created.status_code == 302 and created.headers["Location"].endswith("/r/1")
+    with app.app_context():
+        person = app.db().execute("SELECT * FROM residents WHERE id = 1").fetchone()
+        assert person["low_pct"] == 100 and person["streak"] == 1
+    assert c.post("/r/1/edit", data={"name": "Edited", "age": "71", "low_pct": "25", "streak": "11"}).status_code == 302
+    assert c.post("/r/1/contacts", data={"name": "Carer", "role": "family", "reach": "555"}).status_code == 302
+    assert c.post("/r/1/contacts", data={"name": "Bad", "role": "other"}).status_code == 400
+    with app.app_context():
+        contact = app.db().execute("SELECT id FROM contacts WHERE resident_id = 1").fetchone()[0]
+    assert c.post(f"/r/1/contacts/{contact}/delete").status_code == 302
+
+    assert c.post("/api/meals", json={"resident_id": 1, "served_g": 200, "left_g": 50, "label": "Soup",
+                                      "items": [{"name": "Soup", "protein_g": 0, "eaten_pct": 75}]}).status_code == 201
+    cap = c.post("/capture/upload", content_type="multipart/form-data", data={
+        "meal_id": "resident-cap", "phase": "served", "resident_id": "1",
+        "frames": [(BytesIO(JPEG), "f.jpg")]})
+    assert cap.status_code == 201
+    with app.app_context():
+        app.db().execute("INSERT INTO alerts (resident_id, created, message, notified) VALUES (1,?,?,?)",
+                         ("2026-10-14T12:00", "Test alert", ""))
+        app.db().commit()
+    assert c.post("/r/1/delete").status_code == 302
+    with app.app_context():
+        d = app.db()
+        assert d.execute("SELECT COUNT(*) FROM residents").fetchone()[0] == 0
+        assert d.execute("SELECT COUNT(*) FROM meals").fetchone()[0] == 0
+        assert d.execute("SELECT COUNT(*) FROM meal_items").fetchone()[0] == 0
+        assert d.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 0
+        assert d.execute("SELECT resident_id FROM captures WHERE meal_id = 'resident-cap'").fetchone()[0] is None
+
+
+def test_capture_to_meal_recording():
+    srv, base = serve(Fake(frames=13))
+    app, c = make(glasses=base)
+
+    def burst(meal_id, phase, resident_id=None):
+        return c.post("/capture/glasses/burst", json={"meal_id": meal_id, "phase": phase,
+                                                       "resident_id": resident_id, "label": "Rice, dal"})
+
+    for phase in ("served", "cleared"):
+        assert burst("record-flow", phase, 1).status_code == 201
+    assert b"Record this meal" in c.get("/capture/m/record-flow").data
+    recorded = c.post("/capture/m/record-flow/record", data={"eaten_pct": "60", "items": "Rice, Dal"})
+    assert recorded.status_code == 302
+    with app.app_context():
+        meal = app.db().execute("SELECT * FROM meals WHERE capture_id = 'record-flow'").fetchone()
+        assert meal and meal["source"] == "photo" and meal["served_g"] == 100 and meal["left_g"] == 40
+        items = app.db().execute("SELECT name, protein_g, eaten_pct FROM meal_items WHERE meal_id = ? ORDER BY id",
+                                 (meal["id"],)).fetchall()
+        assert [(i["name"], i["protein_g"], i["eaten_pct"]) for i in items] == [
+            ("Rice", 0, 60), ("Dal", 0, 60)]
+    [capture] = c.get("/api/captures").get_json()
+    assert capture["recorded"] == 60
+    assert c.post("/capture/m/record-flow/record", data={"eaten_pct": "60"}).status_code == 409
+    assert b"Recorded: 60% eaten" in c.get("/capture/m/record-flow").data
+
+    for phase in ("served", "cleared"):
+        assert burst("record-no-resident", phase).status_code == 201
+    assert c.post("/capture/m/record-no-resident/record", data={"eaten_pct": "50"}).status_code == 400
+    assert burst("record-no-clear", "served", 1).status_code == 201
+    assert c.post("/capture/m/record-no-clear/record", data={"eaten_pct": "50"}).status_code == 409
+    srv.shutdown()
 
 
 if __name__ == "__main__":

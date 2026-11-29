@@ -7,6 +7,13 @@ multi-view reconstruction and validated against gravimetric ground truth.
 > measurements pending. Target: arXiv preprint and a workshop submission.
 > Paper: `paper/main.pdf` (built from `paper/main.tex`).
 
+## Quick start (app)
+
+Run `run_app.bat` on Windows or `./run_app.sh` on macOS/Linux. On first start,
+choose **Add a person** or **Load demo residents**. `--seed` replaces all
+residents and meals with demo data. App data lives in `app/care.db` and
+`data/meals/`; open the Records page at `/records`.
+
 **Results so far (no physical-rig numbers yet).** Synthetic = Blender scenes with exact
 mesh volume; Nutrition5k = volume relative to RealSense sensor depth (not true food volume).
 
@@ -180,4 +187,3 @@ of 200 dishes.
 Public benchmark evaluation uses [Nutrition5k](https://github.com/google-research-datasets/Nutrition5k)
 (CC-BY-4.0). Captured data in this repository contains food on tables only — no
 human subjects and no identifiable bystanders.
-

@@ -16,4 +16,18 @@ Stored in <code>{{ c.folder }}</code></p>
 <div class="thumbs">{% for u in frames[ph] %}<a href="{{ u }}" target="_blank"><img src="{{ u }}" alt="{{ ph }} frame {{ loop.index0 }}"></a>{% endfor %}</div>
 {% else %}<p class="muted">Not taken yet. <a href="{{ url_for('capture') }}?meal_id={{ m.meal_id }}&phase={{ ph }}">Take the {{ ph }} burst</a>.</p>{% endif %}
 {% endfor %}
+{% if meal %}
+<p>Recorded: {{ meal.eaten_pct|pct }} eaten for <a href="{{ url_for('dashboard', rid=meal.resident_id) }}">{{ meal.resident }}</a>, {{ meal.served_at }}</p>
+{% elif m.served and m.cleared %}
+<h3>Record this meal</h3>
+<form method="post" action="{{ url_for('capture_record', meal_id=m.meal_id) }}" class="form">
+  <label>Resident <select name="resident_id"><option value="">–</option>{% for r in residents %}<option value="{{ r.id }}" {% if r.id == m.resident_id %}selected{% endif %}>{{ r.name }}</option>{% endfor %}</select></label>
+  <label>Meal <input name="label" value="{{ m.label }}" placeholder="What was served"></label>
+  <label>Eaten % <input name="eaten_pct" type="number" min="0" max="100" step="any"></label>
+  <label>Or served g <input name="served_g" type="number" min="1" step="any"></label>
+  <label>Left g <input name="left_g" type="number" min="0" step="any"></label>
+  <label>Items <input name="items" value="{{ m.label }}" placeholder="Comma-separated names"></label>
+  <button class="btn">Save</button>
+</form>
+{% endif %}
 {% endblock %}

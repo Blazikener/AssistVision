@@ -17,6 +17,8 @@ provider is configured).
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import os
 import json
 import random
@@ -84,6 +86,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 g.db.execute("ALTER TABLE residents ADD COLUMN weight_kg REAL")
             except sqlite3.OperationalError:
                 pass
+            try:  # databases made before capture-to-meal recording
+                g.db.execute("ALTER TABLE meals ADD COLUMN capture_id TEXT")
+            except sqlite3.OperationalError:
+                pass
         return g.db
 
     @app.teardown_appcontext
@@ -144,13 +150,14 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 "alert": protein_gap_alert(done, r["weight_kg"]),
                 "most_left": most_left([i for d in week for i in d["items"]])}
 
-    def record_meal(rid, served_at, label, served_g, left_g, source, items=None):
+    def record_meal(rid, served_at, label, served_g, left_g, source, items=None, capture_id=None):
         r = resident(rid)
         before = low_intake_alert(meals_of(rid)[0], r["low_pct"], r["streak"])
         prev = db().execute("SELECT max(served_at) FROM meals WHERE resident_id = ?", (rid,)).fetchone()[0]
         p_before = protein_gap_alert(protein_days(rid, prev[:10]), r["weight_kg"]) if prev else None
-        mid = db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source) "
-                           "VALUES (?,?,?,?,?,?)", (rid, served_at, label, served_g, left_g, source)).lastrowid
+        mid = db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source, capture_id) "
+                           "VALUES (?,?,?,?,?,?,?)",
+                           (rid, served_at, label, served_g, left_g, source, capture_id)).lastrowid
         for it in items or []:
             db().execute("INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (?,?,?,?)",
                          (mid, it["name"], it["protein_g"], it["eaten_pct"]))
@@ -175,10 +182,230 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         db().commit()
         return meal_intake(served_g, left_g), alert
 
+    def records_sql(args):
+        filters = {key: str(args.get(key, "") or "") for key in ("resident", "source", "q", "from", "to")}
+        try:
+            page = max(1, int(args.get("page", 1)))
+        except (TypeError, ValueError):
+            page = 1
+        filters["page"] = page
+        where, params, resident_id = [], [], None
+        if filters["resident"]:
+            try:
+                resident_id = int(filters["resident"])
+            except ValueError:
+                resident_id = None
+            if resident_id is not None:
+                where.append("m.resident_id = ?")
+                params.append(resident_id)
+        if filters["source"]:
+            where.append("m.source = ?")
+            params.append(filters["source"])
+        if filters["q"]:
+            term = filters["q"].replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            where.append("lower(COALESCE(m.label, '')) LIKE lower(?) ESCAPE '!'")
+            params.append(f"%{term}%")
+        for key, op in (("from", ">="), ("to", "<=")):
+            try:
+                value = date.fromisoformat(filters[key])
+                if value.isoformat() == filters[key]:
+                    where.append(f"substr(m.served_at, 1, 10) {op} ?")
+                    params.append(value.isoformat())
+            except ValueError:
+                pass
+        return (" WHERE " + " AND ".join(where) if where else ""), params, filters, resident_id
+
+    def records_meals(where, params, limit=None, offset=0):
+        query = ("SELECT m.*, r.name AS resident, r.low_pct FROM meals m "
+                 "JOIN residents r ON r.id = m.resident_id" + where + " ORDER BY m.served_at DESC, m.id DESC")
+        values = list(params)
+        if limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            values.extend((limit, offset))
+        rows = db().execute(query, values).fetchall()
+        ids = [row["id"] for row in rows]
+        items = {}
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            for item in db().execute(f"SELECT meal_id, name FROM meal_items WHERE meal_id IN ({marks}) ORDER BY id", ids):
+                items.setdefault(item["meal_id"], []).append(item["name"])
+        result = []
+        for row in rows:
+            intake = meal_intake(row["served_g"], row["left_g"])
+            pct = intake.get("eaten_pct")
+            result.append({"id": row["id"], "served_at": row["served_at"], "resident_id": row["resident_id"],
+                           "resident": row["resident"], "label": row["label"], "served_g": row["served_g"],
+                           "left_g": row["left_g"], "eaten_pct": pct, "source": row["source"],
+                           "capture_id": row["capture_id"], "low": pct is not None and pct < row["low_pct"],
+                           "items": items.get(row["id"], [])})
+        return result
+
+    def records_context(args):
+        where, params, filters, resident_id = records_sql(args)
+        total = db().execute("SELECT COUNT(*) FROM meals m" + where, params).fetchone()[0]
+        per_page = 50
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = filters["page"]
+        meals = records_meals(where, params, per_page, (page - 1) * per_page)
+        start = (now() - timedelta(days=6)).isoformat()
+        tiles = {
+            "residents": db().execute("SELECT COUNT(*) FROM residents").fetchone()[0],
+            "meals_total": db().execute("SELECT COUNT(*) FROM meals").fetchone()[0],
+            "meals_today": db().execute("SELECT COUNT(*) FROM meals WHERE substr(served_at, 1, 10) = ?",
+                                        (now().isoformat(),)).fetchone()[0],
+            "eaten_pct_7d": db().execute(
+                "SELECT 100.0 * SUM(served_g - left_g) / NULLIF(SUM(served_g), 0) FROM meals "
+                "WHERE substr(served_at, 1, 10) >= ? AND substr(served_at, 1, 10) <= ?",
+                (start, now().isoformat())).fetchone()[0],
+            "alerts_7d": db().execute("SELECT COUNT(*) FROM alerts WHERE substr(created, 1, 10) >= ?",
+                                      (start,)).fetchone()[0],
+            "captures": len(capture_rows()),
+            "alerting": [{"id": row["id"], "name": row["name"]}
+                         for row in db().execute("SELECT * FROM residents ORDER BY name")
+                         if summary(row)["alert"] is not None],
+        }
+        alert_where, alert_params = (" WHERE a.resident_id = ?", [resident_id]) if resident_id is not None else ("", [])
+        alerts = [dict(row) for row in db().execute(
+            "SELECT a.created, a.resident_id, r.name AS resident, a.message, a.notified "
+            "FROM alerts a JOIN residents r ON r.id = a.resident_id" + alert_where +
+            " ORDER BY a.created DESC, a.id DESC LIMIT 50", alert_params)]
+        return {"filters": filters, "tiles": tiles, "meals": meals, "total": total, "page": page,
+                "pages": pages, "per_page": per_page, "alerts": alerts,
+                "captures": capture_rows(resident_id), "residents": [dict(r) for r in
+                    db().execute("SELECT id, name FROM residents ORDER BY name")],
+                "sources": [row[0] for row in db().execute(
+                    "SELECT DISTINCT source FROM meals ORDER BY source")],
+                "updated": datetime.now().strftime("%H:%M:%S")}
+
     @app.get("/")
     def home():
         cards = [summary(r) for r in db().execute("SELECT * FROM residents ORDER BY name")]
         return render_template("home.html", cards=cards, today=now())
+
+    @app.get("/records")
+    def records():
+        return render_template("records.html", today=now(), rec=records_context(request.args))
+
+    @app.get("/records/data")
+    def records_data():
+        return render_template("_records.html", rec=records_context(request.args))
+
+    @app.get("/api/records")
+    def api_records():
+        return jsonify(records_context(request.args))
+
+    @app.get("/records/meals.csv")
+    def records_meals_csv():
+        where, params, _filters, _resident_id = records_sql(request.args)
+        meals = records_meals(where, params)
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(("id", "served_at", "resident", "label", "served_g", "left_g", "eaten_pct", "source",
+                         "capture_id", "items"))
+        for meal in meals:
+            writer.writerow((meal["id"], meal["served_at"], meal["resident"], meal["label"], meal["served_g"],
+                             meal["left_g"], meal["eaten_pct"], meal["source"], meal["capture_id"],
+                             ";".join(meal["items"])))
+        return Response(output.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=meals.csv"})
+
+    @app.get("/records/captures.csv")
+    def records_captures_csv():
+        sync_captures()
+        rows = db().execute("SELECT c.meal_id, c.phase, r.name AS resident, c.label, c.created, c.frames, "
+                            "c.source, c.framesize, c.sensor, c.folder FROM captures c "
+                            "LEFT JOIN residents r ON r.id = c.resident_id ORDER BY c.created DESC").fetchall()
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(("meal_id", "phase", "resident", "label", "created", "frames", "source", "framesize",
+                         "sensor", "folder"))
+        writer.writerows(tuple(row) for row in rows)
+        return Response(output.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=captures.csv"})
+
+    def resident_form_values():
+        f = request.form
+        name = f.get("name", "").strip()
+        if not name:
+            return None
+        try:
+            age = int(f["age"]) if f.get("age", "").strip() else None
+            weight = float(f["weight_kg"]) if f.get("weight_kg", "").strip() else None
+            low_pct = min(100.0, max(1.0, float(f.get("low_pct") or 50)))
+            streak = min(10, max(1, int(f.get("streak") or 3)))
+        except (TypeError, ValueError):
+            abort(400)
+        return name, age, weight, f.get("notes", "").strip(), low_pct, streak
+
+    @app.get("/residents/new")
+    def resident_new():
+        return render_template("resident_form.html", today=now(), r=None, contacts=[], action=url_for("residents_create"))
+
+    @app.post("/residents")
+    def residents_create():
+        values = resident_form_values()
+        if values is None:
+            abort(400)
+        rid = db().execute("INSERT INTO residents (name, age, weight_kg, notes, low_pct, streak) "
+                           "VALUES (?,?,?,?,?,?)", values).lastrowid
+        db().commit()
+        return redirect(url_for("dashboard", rid=rid))
+
+    @app.get("/r/<int:rid>/edit")
+    def resident_edit(rid):
+        r = resident(rid)
+        contacts = db().execute("SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,)).fetchall()
+        return render_template("resident_form.html", today=now(), r=r, contacts=contacts,
+                               action=url_for("resident_edit_save", rid=rid))
+
+    @app.post("/r/<int:rid>/edit")
+    def resident_edit_save(rid):
+        resident(rid)
+        values = resident_form_values()
+        if values is None:
+            abort(400)
+        db().execute("UPDATE residents SET name = ?, age = ?, weight_kg = ?, notes = ?, low_pct = ?, streak = ? "
+                     "WHERE id = ?", (*values, rid))
+        db().commit()
+        return redirect(url_for("dashboard", rid=rid))
+
+    @app.post("/r/<int:rid>/contacts")
+    def resident_contact_add(rid):
+        resident(rid)
+        name, role = request.form.get("name", "").strip(), request.form.get("role", "")
+        if not name or role not in ("family", "doctor"):
+            abort(400)
+        db().execute("INSERT INTO contacts (resident_id, name, role, reach) VALUES (?,?,?,?)",
+                     (rid, name, role, request.form.get("reach", "").strip() or None))
+        db().commit()
+        return redirect(url_for("resident_edit", rid=rid))
+
+    @app.post("/r/<int:rid>/contacts/<int:cid>/delete")
+    def resident_contact_delete(rid, cid):
+        resident(rid)
+        db().execute("DELETE FROM contacts WHERE id = ? AND resident_id = ?", (cid, rid))
+        db().commit()
+        return redirect(url_for("resident_edit", rid=rid))
+
+    @app.post("/r/<int:rid>/delete")
+    def resident_delete(rid):
+        resident(rid)
+        d = db()
+        d.execute("DELETE FROM meal_items WHERE meal_id IN (SELECT id FROM meals WHERE resident_id = ?)", (rid,))
+        d.execute("DELETE FROM meals WHERE resident_id = ?", (rid,))
+        d.execute("DELETE FROM alerts WHERE resident_id = ?", (rid,))
+        d.execute("DELETE FROM contacts WHERE resident_id = ?", (rid,))
+        d.execute("UPDATE captures SET resident_id = NULL WHERE resident_id = ?", (rid,))
+        d.execute("DELETE FROM residents WHERE id = ?", (rid,))
+        d.commit()
+        return redirect(url_for("home"))
+
+    @app.post("/demo")
+    def load_demo():
+        if db().execute("SELECT 1 FROM residents LIMIT 1").fetchone():
+            return "", 409
+        seed(app, now())
+        return redirect(url_for("home"))
 
     @app.get("/r/<int:rid>")
     def dashboard(rid):
@@ -294,14 +521,18 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     def capture_rows(rid=None):
         sync_captures()
-        q = ("SELECT c.*, r.name AS resident FROM captures c LEFT JOIN residents r ON r.id = c.resident_id"
+        q = ("SELECT c.*, r.name AS resident, linked.served_g AS recorded_served_g, "
+             "linked.left_g AS recorded_left_g FROM captures c LEFT JOIN residents r ON r.id = c.resident_id "
+             "LEFT JOIN meals linked ON linked.capture_id = c.meal_id"
              + (" WHERE c.resident_id = ?" if rid else "") + " ORDER BY c.created DESC")
         meals = {}
         for c in db().execute(q, (rid,) if rid else ()):
             m = meals.setdefault(c["meal_id"], {"meal_id": c["meal_id"], "resident": None, "resident_id": None,
-                                                "label": "", "created": c["created"]})
+                                                "label": "", "created": c["created"], "recorded": None})
             urls = frame_urls(c["meal_id"], c["phase"])
             m[c["phase"]] = dict(c, thumb=urls[len(urls) // 2] if urls else None)
+            if c["recorded_served_g"] is not None:
+                m["recorded"] = meal_intake(c["recorded_served_g"], c["recorded_left_g"]).get("eaten_pct")
             m["resident"] = m["resident"] or c["resident"]
             m["resident_id"] = m["resident_id"] or c["resident_id"]
             m["label"] = m["label"] or c["label"]
@@ -328,7 +559,58 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         if m is None:
             abort(404)
         frames = {ph: frame_urls(meal_id, ph) for ph in glasses_client.PHASES}
-        return render_template("capture_detail.html", today=now(), m=m, frames=frames)
+        row = db().execute("SELECT m.*, r.name AS resident FROM meals m "
+                           "JOIN residents r ON r.id = m.resident_id WHERE m.capture_id = ? ORDER BY m.id LIMIT 1",
+                           (meal_id,)).fetchone()
+        meal = dict(row, **meal_intake(row["served_g"], row["left_g"])) if row else None
+        residents = db().execute("SELECT id, name FROM residents ORDER BY name").fetchall()
+        return render_template("capture_detail.html", today=now(), m=m, frames=frames, meal=meal, residents=residents)
+
+    @app.post("/capture/m/<meal_id>/record")
+    def capture_record(meal_id):
+        if not MEAL_ID.match(meal_id):
+            abort(404)
+        bursts = {row["phase"]: row for row in db().execute(
+            "SELECT * FROM captures WHERE meal_id = ? AND phase IN ('served', 'cleared')", (meal_id,))}
+        if "served" not in bursts or "cleared" not in bursts:
+            return "", 409
+        if db().execute("SELECT 1 FROM meals WHERE capture_id = ? LIMIT 1", (meal_id,)).fetchone():
+            return "", 409
+        served = bursts["served"]
+        raw_rid = request.form.get("resident_id", "").strip()
+        try:
+            rid = int(raw_rid) if raw_rid else served["resident_id"]
+        except ValueError:
+            return "", 400
+        if rid is None or db().execute("SELECT 1 FROM residents WHERE id = ?", (rid,)).fetchone() is None:
+            return "", 400
+        label = request.form.get("label", "").strip() or served["label"] or ""
+        pct_text = request.form.get("eaten_pct", "").strip()
+        served_text, left_text = request.form.get("served_g", "").strip(), request.form.get("left_g", "").strip()
+        items_text = request.form.get("items", "")
+        items = [name.strip() for name in items_text.split(",") if name.strip()]
+        if pct_text:
+            try:
+                pct = float(pct_text)
+                if not 0 <= pct <= 100:
+                    return "", 400
+            except ValueError:
+                return "", 400
+            served_g, left_g, source = 100.0, 100.0 - pct, "photo"
+        elif served_text and left_text:
+            try:
+                served_g, left_g = float(served_text), float(left_text)
+                if served_g <= 0 or left_g < 0 or left_g > served_g:
+                    return "", 400
+            except ValueError:
+                return "", 400
+            source = "scale"
+            pct = meal_intake(served_g, left_g).get("eaten_pct")
+        else:
+            return "", 400
+        item_rows = [{"name": name, "protein_g": 0, "eaten_pct": pct} for name in items]
+        record_meal(rid, served["created"][:16], label, served_g, left_g, source, item_rows, capture_id=meal_id)
+        return redirect(url_for("capture_detail", meal_id=meal_id))
 
     @app.post("/capture/m/<meal_id>/delete")
     def capture_delete(meal_id):

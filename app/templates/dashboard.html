@@ -4,7 +4,8 @@
 <a class="back" href="{{ url_for('home') }}">← All people</a>
 <div class="row head">
   <div><h1>{{ r.name }}, {{ r.age }}</h1><p class="muted">{{ r.notes }}</p></div>
-  <a class="btn" href="{{ url_for('report', rid=r.id) }}">Weekly report for doctor</a>
+  <div class="row"><a class="btn" href="{{ url_for('report', rid=r.id) }}">Weekly report for doctor</a>
+    <a class="btn" href="{{ url_for('resident_edit', rid=r.id) }}">Edit</a></div>
 </div>
 {% if s.alert %}
 <div class="alert"><strong>Eating less than usual.</strong> The last {{ s.alert.meals }} meals were each under {{ r.low_pct|round|int }}% eaten (average {{ s.alert.mean_eaten_pct|round|int }}%), starting {{ s.alert.since|dshort }} {{ s.alert.since|hm }}.</div>
@@ -29,7 +30,7 @@
     <thead><tr><th>When</th><th>Meal</th><th class="num">Served</th><th class="num">Eaten</th></tr></thead>
     <tbody>
     {% for m in recent %}
-      <tr><td>{{ m.served_at|dshort }}, {{ m.served_at|hm }}</td><td>{{ m.label }}</td><td class="num">{% if m.source == 'glasses' %}<span class="muted">photo, % only</span>{% else %}{{ m.served_g|round|int }} g{% endif %}</td>
+      <tr><td>{{ m.served_at|dshort }}, {{ m.served_at|hm }}</td><td>{{ m.label }}</td><td class="num">{% if m.source in ('glasses', 'photo') %}<span class="muted">photo, % only</span>{% else %}{{ m.served_g|round|int }} g{% endif %}</td>
           <td class="num {{ 'lowtxt' if m.eaten_pct is not none and m.eaten_pct < r.low_pct }}">{{ m.eaten_pct|pct }}</td></tr>
     {% endfor %}
     </tbody>
