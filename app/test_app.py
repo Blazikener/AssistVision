@@ -527,6 +527,55 @@ def test_leftovers_uses_grams_weighted_intake():
          plate_items.items_on_plate, plate_items.items_eaten, plate_items.view) = originals
 
 
+def test_low_intake_alert_created_when_leftovers_complete_streak():
+    import cv2
+    import numpy as np
+    import food_id
+    import plate_items
+
+    originals = (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_on_plate,
+                 plate_items.items_eaten, plate_items.view)
+    food_id.available = lambda: True
+    food_id.identify = lambda _image, _names: [{"name": "rice", "score": 0.9}]
+    food_id.classify_regions = lambda _regions, _names: ["rice"]
+
+    def no_clusters(_image, _k):
+        raise ValueError("too little food found")
+
+    plate_items.items_on_plate = no_clusters
+    plate_items.items_eaten = lambda _served, _cleared, _k: [
+        {"x": 0, "y": 0, "served_cm2": 10, "eaten_pct": 20, "method": "mat"}]
+    plate_items.view = lambda _image: (np.full((300, 300, 3), 100, np.uint8), "mat")
+    app, c = make(seeded=False, analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+    try:
+        with app.app_context():
+            rid = app.db().execute(
+                "INSERT INTO residents (name, low_pct, streak) VALUES ('Alert test', 50, 3)").lastrowid
+            app.record_meal(rid, "2026-10-14T10:00", "Earlier 1", 100, 60, "manual")
+            app.record_meal(rid, "2026-10-14T11:00", "Earlier 2", 100, 60, "manual")
+            assert app.db().execute("SELECT COUNT(*) FROM alerts WHERE resident_id = ?", (rid,)).fetchone()[0] == 0
+
+        def burst(phase):
+            return c.post("/capture/upload", content_type="multipart/form-data", data={
+                "meal_id": "leftovers-alert", "phase": phase, "resident_id": str(rid),
+                "frames": [(BytesIO(jpeg), f"{phase}-{index}.jpg") for index in range(3)]})
+
+        assert burst("served").status_code == 201
+        with app.app_context():
+            assert app.db().execute("SELECT COUNT(*) FROM alerts WHERE resident_id = ?", (rid,)).fetchone()[0] == 0
+        assert burst("cleared").status_code == 201
+        with app.app_context():
+            alerts = app.db().execute(
+                "SELECT message FROM alerts WHERE resident_id = ? AND message NOT LIKE '%protein%'", (rid,)).fetchall()
+            assert len(alerts) == 1 and "ate under 50%" in alerts[0]["message"]
+    finally:
+        (food_id.available, food_id.identify, food_id.classify_regions,
+         plate_items.items_on_plate, plate_items.items_eaten, plate_items.view) = originals
+
+
 def test_three_served_captures_are_dashboard_entries():
     import cv2
     import food_id

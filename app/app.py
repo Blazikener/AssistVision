@@ -193,6 +193,15 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 "alert": protein_gap_alert(done, r["weight_kg"]),
                 "most_left": most_left([i for d in week for i in d["items"]])}
 
+    def save_low_intake_alert(r, before, created):
+        alert = low_intake_alert(meals_of(r["id"])[0], r["low_pct"], r["streak"])
+        if alert and not before:
+            who = [c["name"] for c in db().execute("SELECT name FROM contacts WHERE resident_id = ?", (r["id"],))]
+            msg = f"{r['name']} ate under {r['low_pct']:.0f}% of the last {alert['meals']} meals (average {alert['mean_eaten_pct']:.0f}%)."
+            db().execute("INSERT INTO alerts (resident_id, created, message, notified) VALUES (?,?,?,?)",
+                         (r["id"], created, msg, ", ".join(who)))
+        return alert
+
     def record_meal(rid, served_at, label, served_g, left_g, source, items=None, capture_id=None):
         r = resident(rid)
         before = low_intake_alert(meals_of(rid)[0], r["low_pct"], r["streak"])
@@ -218,12 +227,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 msg += " Most of each dish was eaten, so the menu itself is short on protein."
             db().execute("INSERT INTO alerts (resident_id, created, message, notified) VALUES (?,?,?,?)",
                          (rid, served_at, msg, ", ".join(who)))
-        alert = low_intake_alert(meals_of(rid)[0], r["low_pct"], r["streak"])
-        if alert and not before:
-            who = [c["name"] for c in db().execute("SELECT name FROM contacts WHERE resident_id = ?", (rid,))]
-            msg = f"{r['name']} ate under {r['low_pct']:.0f}% of the last {alert['meals']} meals (average {alert['mean_eaten_pct']:.0f}%)."
-            db().execute("INSERT INTO alerts (resident_id, created, message, notified) VALUES (?,?,?,?)",
-                         (rid, served_at, msg, ", ".join(who)))
+        alert = save_low_intake_alert(r, before, served_at)
         db().commit()
         return meal_intake(served_g, left_g), alert
 
@@ -796,6 +800,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         item_rows = db().execute("SELECT * FROM meal_items WHERE meal_id = ? ORDER BY id", (meal["id"],)).fetchall()
         if not item_rows:
             return
+        r = resident(meal["resident_id"])
+        low_intake_before = low_intake_alert(meals_of(r["id"])[0], r["low_pct"], r["streak"])
         current = analysis_data(meal_id) or {}
         names = [food["name"] for food in current.get("foods") or item_rows]
         save_analysis(meal_id, "analysing", foods=current.get("foods"), items=current.get("items"),
@@ -839,6 +845,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         for item in items:
             db().execute("UPDATE meal_items SET eaten_pct = ? WHERE meal_id = ? AND lower(name) = lower(?)",
                          (item["eaten_pct"], meal["id"], item["name"]))
+        save_low_intake_alert(r, low_intake_before, datetime.now().isoformat(timespec="seconds"))
         current_items = current.get("items") or items
         updated = {item["name"].casefold(): item for item in items}
         current_items = [{**item, "eaten_pct": updated.get(item["name"].casefold(), item)["eaten_pct"]}
