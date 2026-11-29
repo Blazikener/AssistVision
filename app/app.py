@@ -847,15 +847,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         served_text, left_text = request.form.get("served_g", "").strip(), request.form.get("left_g", "").strip()
         items_text = request.form.get("items", "")
         items = [name.strip() for name in items_text.split(",") if name.strip()]
-        if pct_text:
-            try:
-                pct = float(pct_text)
-                if not 0 <= pct <= 100:
-                    return "", 400
-            except ValueError:
-                return "", 400
-            served_g, left_g, source = 100.0, 100.0 - pct, "photo"
-        elif served_text and left_text:
+        if served_text and left_text:
             try:
                 served_g, left_g = float(served_text), float(left_text)
                 if served_g <= 0 or left_g < 0 or left_g > served_g:
@@ -864,6 +856,14 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 return "", 400
             source = "scale"
             pct = meal_intake(served_g, left_g).get("eaten_pct")
+        elif pct_text:
+            try:
+                pct = float(pct_text)
+                if not 0 <= pct <= 100:
+                    return "", 400
+            except ValueError:
+                return "", 400
+            served_g, left_g, source = 100.0, 100.0 - pct, "photo"
         else:
             return "", 400
         protein = {food["name"].casefold(): food["protein_g"] for food in load_foods(app.config["FOODS"])}

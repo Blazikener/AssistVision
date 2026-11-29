@@ -274,6 +274,15 @@ def test_capture_to_meal_recording():
     assert b"Recorded: 60% eaten" in c.get("/capture/m/record-flow").data
 
     for phase in ("served", "cleared"):
+        assert burst("scale-precedence", phase, 1).status_code == 201
+    assert c.post("/capture/m/scale-precedence/record", data={
+        "served_g": "250", "left_g": "50", "eaten_pct": "20"}).status_code == 302
+    with app.app_context():
+        meal = app.db().execute("SELECT served_g, left_g, source FROM meals "
+                                "WHERE capture_id = 'scale-precedence'").fetchone()
+        assert tuple(meal) == (250, 50, "scale")
+
+    for phase in ("served", "cleared"):
         assert burst("record-no-resident", phase).status_code == 201
     assert c.post("/capture/m/record-no-resident/record", data={"eaten_pct": "50"}).status_code == 400
     assert burst("record-no-clear", "served", 1).status_code == 201
