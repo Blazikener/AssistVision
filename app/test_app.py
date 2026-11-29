@@ -91,7 +91,8 @@ def test_capture_page_and_glasses_proxy():
     assert r.status_code == 201 and r.get_json()["meta"]["frames"] == 13 and len(r.get_json()["frames"]) == 13
     assert c.get(r.get_json()["frames"][0]).data == JPEG
     assert c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "served"}).status_code == 409
-    assert c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "cleared"}).status_code == 201
+    assert c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "cleared",
+                                                  "resident_id": 2}).status_code == 201
     [m] = c.get("/api/captures").get_json()
     assert m["resident_id"] == 1 and m["cleared"]["resident_id"] == 1 and m["label"] == "Rice, dal"
     assert m["served"]["frames"] == 13 and m["cleared"]["source"] == "glasses"
