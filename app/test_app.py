@@ -280,7 +280,7 @@ def test_capture_to_meal_recording():
     assert recorded.status_code == 302
     with app.app_context():
         meal = app.db().execute("SELECT * FROM meals WHERE capture_id = 'record-flow'").fetchone()
-        assert meal and meal["source"] == "camera" and meal["served_g"] == 300 and meal["left_g"] == 120
+        assert meal and meal["source"] == "photo" and meal["served_g"] == 300 and meal["left_g"] == 120
         items = app.db().execute("SELECT name, grams, kcal, protein_g, carbs_g, fat_g, quantity, eaten_pct "
                                  "FROM meal_items WHERE meal_id = ? ORDER BY id",
                                  (meal["id"],)).fetchall()
@@ -324,6 +324,28 @@ def test_capture_to_meal_recording():
     assert burst("record-race", "served", 1).status_code == 201
     assert c.post("/capture/m/record-race/record", data={"eaten_pct": "50"}).status_code == 409
     srv.shutdown()
+
+
+def test_explicit_pct_capture_is_a_measured_photo_meal():
+    app, c = make(seeded=False)
+    with app.app_context():
+        rid = app.db().execute("INSERT INTO residents (name) VALUES ('Photo record')").lastrowid
+        app.db().commit()
+    response = c.post("/capture/upload", content_type="multipart/form-data", data={
+        "meal_id": "photo-measured", "phase": "served", "resident_id": str(rid),
+        "frames": [(BytesIO(JPEG), f"frame-{index}.jpg") for index in range(3)]})
+    assert response.status_code == 201
+    assert c.post("/capture/m/photo-measured/record",
+                  data={"eaten_pct": "100", "items": "rice"}).status_code == 302
+
+    with app.app_context():
+        meal = app.db().execute(
+            "SELECT source, left_g, served_at FROM meals WHERE capture_id = 'photo-measured'").fetchone()
+        assert meal and meal["source"] == "photo" and meal["left_g"] == 0
+        day = meal["served_at"][:10]
+    assert len(c.get("/api/records?source=photo").get_json()["meals"]) == 1
+    fragment = c.get(f"/r/{rid}/data?day={day}").data
+    assert b'<div class="big">100%</div><div class="muted">eaten</div>' in fragment
 
 
 def test_capture_analysis_auto_records_and_unrecords():

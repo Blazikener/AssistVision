@@ -1110,7 +1110,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             item_rows.append({"name": name.capitalize(), **values, "eaten_pct": pct, "quantity": "serving"})
         if not scale:
             served_g = sum(item["grams"] for item in item_rows) or 100.0
-            left_g, source = served_g * (1 - pct / 100), "camera"
+            left_g = served_g * (1 - pct / 100)
+            source = "photo" if pct_text else "camera"
         if not label:
             label = ", ".join(name.capitalize() for name in names)
         try:
