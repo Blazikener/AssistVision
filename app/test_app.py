@@ -423,6 +423,20 @@ def test_capture_analysis_auto_records_and_unrecords():
         with app.app_context():
             status = app.db().execute("SELECT status FROM analyses WHERE meal_id = 'analysis-ok'").fetchone()
             assert status["status"] == "done"
+            linked_meal = app.db().execute("SELECT id FROM meals WHERE capture_id = 'analysis-ok'").fetchone()
+            assert linked_meal
+            assert app.db().execute("SELECT COUNT(*) FROM meal_items WHERE meal_id = ?",
+                                    (linked_meal["id"],)).fetchone()[0] > 0
+            app.db().execute("INSERT INTO alerts (resident_id, created, message, notified) "
+                             "VALUES (1, '2026-11-29T12:00', 'Keep this alert', '')")
+            app.db().commit()
+        assert b"dashboard entry too?" in c.get("/capture/m/analysis-ok").data
+        assert c.post("/capture/m/analysis-ok/delete").status_code == 302
+        with app.app_context():
+            assert app.db().execute("SELECT 1 FROM meals WHERE capture_id = 'analysis-ok'").fetchone() is None
+            assert app.db().execute("SELECT 1 FROM meal_items WHERE meal_id = ?",
+                                    (linked_meal["id"],)).fetchone() is None
+            assert app.db().execute("SELECT COUNT(*) FROM alerts WHERE message = 'Keep this alert'").fetchone()[0] == 1
 
         with app.app_context():
             app.db().execute(

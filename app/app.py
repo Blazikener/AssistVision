@@ -1120,6 +1120,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         if not MEAL_ID.match(meal_id):
             abort(404)
         shutil.rmtree(os.path.join(app.config["MEALS"], meal_id), ignore_errors=True)
+        db().execute("DELETE FROM meal_items WHERE meal_id IN (SELECT id FROM meals WHERE capture_id = ?)",
+                     (meal_id,))
+        db().execute("DELETE FROM meals WHERE capture_id = ?", (meal_id,))
         db().execute("DELETE FROM captures WHERE meal_id = ?", (meal_id,))
         db().execute("DELETE FROM analyses WHERE meal_id = ?", (meal_id,))
         db().commit()

@@ -7,7 +7,7 @@
     <p class="muted">{% if m.resident %}<a href="{{ url_for('dashboard', rid=m.resident_id) }}">{{ m.resident }}</a>{% else %}Profile entry{% endif %}{% if m.label %} · {{ m.label }}{% endif %}</p>
   </div>
   <form method="post" action="{{ url_for('capture_delete', meal_id=m.meal_id) }}"
-        onsubmit='return confirm({{ ("Delete capture " ~ m.meal_id ~ " and its meal record?")|tojson }})'>
+        onsubmit='return confirm({{ ("Delete capture " ~ m.meal_id ~ " and its dashboard entry too?")|tojson }})'>
     <button class="btn danger">Delete capture</button>
   </form>
 </div>
