@@ -2,7 +2,7 @@
 import cv2
 import numpy as np
 
-from plate_items import ARUCO, MAT_MARKERS, items_eaten, plate_eaten
+from plate_items import ARUCO, MAT_MARKERS, items_eaten, items_on_plate, plate_eaten
 
 S, CX, CY = 2000.0, 600, 450  # px per m, plate centre in the image
 
@@ -50,19 +50,31 @@ def test_needs_both_markers():
     raise AssertionError("expected ValueError")
 
 
+def test_items_on_plate_mat_areas():
+    served = scene([(-0.05, 0.0, 0.04, DAL), (0.05, 0.03, 0.035, CURRY)])
+    out = sorted(items_on_plate(served, 2), key=lambda item: item["x"])
+    expected = [np.pi * 4.0 ** 2, np.pi * 3.5 ** 2]
+    assert all(item["method"] == "mat" for item in out)
+    assert all(abs(item["area_cm2"] / area - 1) < 0.15 for item, area in zip(out, expected)), out
+
+
 def test_plate_outline_estimates_eaten_area():
     served = np.full((600, 800, 3), (65, 65, 65), np.uint8)
     cv2.ellipse(served, (400, 300), (300, 200), 20, 0, 360, (175, 175, 175), -1)
-    cv2.ellipse(served, (340, 300), (42, 30), 0, 0, 360, (30, 80, 210), -1)
-    cv2.ellipse(served, (460, 300), (42, 30), 0, 0, 360, (30, 80, 210), -1)
+    cv2.ellipse(served, (276, 255), (120, 80), 20, 0, 360, (30, 80, 210), -1)
+    cv2.ellipse(served, (524, 345), (120, 80), 20, 0, 360, (30, 80, 210), -1)
     cleared = np.full_like(served, (65, 65, 65))
     cv2.ellipse(cleared, (400, 300), (300, 200), 20, 0, 360, (175, 175, 175), -1)
-    cv2.ellipse(cleared, (340, 300), (42, 30), 0, 0, 360, (30, 80, 210), -1)
+    cv2.ellipse(cleared, (276, 255), (120, 80), 20, 0, 360, (30, 80, 210), -1)
     result = plate_eaten(served, cleared)
     assert result["method"] == "plate"
     assert abs(result["eaten_area_pct"] - 50) <= 8, result
     items = items_eaten(served, cleared, 1)
     assert items and items[0]["method"] == "plate"
+    clustered = sorted(items_on_plate(served, 2), key=lambda item: item["x"])
+    expected_area = np.pi * 5.0 ** 2
+    assert all(item["method"] == "plate" for item in clustered)
+    assert all(abs(item["area_cm2"] / expected_area - 1) < 0.15 for item in clustered), clustered
 
 
 def test_plate_outline_rejects_empty_image():
