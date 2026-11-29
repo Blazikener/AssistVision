@@ -117,6 +117,33 @@ def _vote(labels: np.ndarray, m: np.ndarray, k: int) -> np.ndarray:
     return np.where(labels < 0, -1, out)
 
 
+def items_on_plate(img: np.ndarray, k: int) -> list[dict]:
+    """Cluster served food pixels and return their centres and areas."""
+    plate_view, method = view(img)
+    mask, lab = food_mask(plate_view)
+    features, points = _features(lab, mask)
+    if len(features) < 50 * k:
+        raise ValueError("too little food found")
+    if k == 1:
+        labels = np.zeros(len(features), np.int32)
+    else:
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 0.5)
+        cv2.setRNGSeed(0)
+        _, labels, _ = cv2.kmeans(features, k, None, criteria, 5, cv2.KMEANS_PP_CENTERS)
+        labels = labels.ravel()
+    labels = _vote(labels, mask, k)
+    n = mask.shape[0]
+    out = []
+    for i in range(k):
+        cluster = points[labels == i]
+        if not len(cluster):
+            continue
+        cx, cy = cluster.mean(0)
+        out.append({"x": (cx - n / 2) / PX_PER_M, "y": (n / 2 - cy) / PX_PER_M,
+                    "area_cm2": len(cluster) / 100.0, "method": method})
+    return out
+
+
 def items_eaten(served: np.ndarray, cleared: np.ndarray, k: int) -> list[dict]:
     """Per-item eaten share from a served and a cleared photo (BGR) of the same plate."""
     served_view, served_method = view(served)
