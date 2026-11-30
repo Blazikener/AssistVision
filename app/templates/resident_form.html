@@ -7,6 +7,12 @@
   <label>Name <input name="name" value="{{ r.name if r else '' }}" required></label>
   <label>Age <input name="age" type="number" value="{{ r.age if r else '' }}"></label>
   <label>Weight (kg) <input name="weight_kg" type="number" step="any" value="{{ r.weight_kg if r and r.weight_kg is not none else '' }}"></label>
+  <fieldset class="goalset"><legend>Daily goals <span class="muted">(leave blank for the default)</span></legend>
+    <label>Calories (kcal) <input name="kcal_goal" type="number" min="1" step="any" placeholder="1800" value="{{ r.kcal_goal if r and r.kcal_goal is not none else '' }}"></label>
+    <label>Protein (g) <input name="protein_goal" type="number" min="1" step="any" placeholder="1 g per kg body weight, or 50" value="{{ r.protein_goal if r and r.protein_goal is not none else '' }}"></label>
+    <label>Carbs (g) <input name="carbs_goal" type="number" min="1" step="any" placeholder="225" value="{{ r.carbs_goal if r and r.carbs_goal is not none else '' }}"></label>
+    <label>Fat (g) <input name="fat_goal" type="number" min="1" step="any" placeholder="60" value="{{ r.fat_goal if r and r.fat_goal is not none else '' }}"></label>
+  </fieldset>
   <label>Notes <textarea name="notes">{{ r.notes if r else '' }}</textarea></label>
   <label>Low-intake threshold (%) <input name="low_pct" type="number" min="1" max="100" step="any" value="{{ r.low_pct if r else 50 }}"></label>
   <label>Meals in a row <input name="streak" type="number" min="1" max="10" value="{{ r.streak if r else 3 }}"></label>

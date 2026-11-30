@@ -717,10 +717,57 @@ def test_dashboard_nutrition_totals_are_eaten_weighted():
             "quantity": "serving", "eaten_pct": 50}])
 
     fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
-    assert b'<div class="big">50</div><div class="muted">kcal eaten</div>' in fragment
+    assert re.search(rb'<div class="goal-label">Calories</div>\s*<div class="goal-value"><span class="big">50</span>', fragment)
+    assert b"1750 kcal to go" in fragment
     assert b"<caption>Nutrition eaten</caption>" in fragment
     assert re.search(rb'<tr><td>[^<]*</td>\s*<td class="num">1</td>\s*<td class="num">50</td>', fragment)
     assert re.search(rb'<tr class="total">.*?<th class="num">100</th>', fragment, re.S)
+
+
+def test_goals_from_profile_form():
+    app, c = make(seeded=False)
+    with app.app_context():
+        rid = app.db().execute("INSERT INTO residents (name, weight_kg) VALUES ('Goals', 60)").lastrowid
+        app.db().commit()
+    fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
+    assert b"/ 60 g" in fragment and b"/ 1800 kcal" in fragment
+    c.post(f"/r/{rid}/edit", data={"name": "Goals", "weight_kg": "60", "kcal_goal": "1500", "protein_goal": "",
+                                   "carbs_goal": "180", "fat_goal": "50"})
+    fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
+    assert b"/ 1500 kcal" in fragment and b"/ 180 g" in fragment and b"/ 50 g" in fragment and b"/ 60 g" in fragment
+
+
+def test_old_meals_get_macros_from_food_list():
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "old.db")
+    old = sqlite3.connect(path)
+    old.executescript("""
+CREATE TABLE residents (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, notes TEXT,
+  low_pct REAL NOT NULL DEFAULT 50, streak INTEGER NOT NULL DEFAULT 3, weight_kg REAL);
+CREATE TABLE meals (id INTEGER PRIMARY KEY, resident_id INTEGER NOT NULL, served_at TEXT NOT NULL,
+  label TEXT, served_g REAL NOT NULL, left_g REAL NOT NULL, source TEXT NOT NULL DEFAULT 'manual');
+CREATE TABLE meal_items (id INTEGER PRIMARY KEY, meal_id INTEGER NOT NULL, name TEXT NOT NULL,
+  protein_g REAL NOT NULL, eaten_pct REAL NOT NULL);
+INSERT INTO residents (name) VALUES ('Old');
+INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source) VALUES (1, '2026-10-14T08:00', 'Idli', 200, 0, 'camera');
+INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (1, 'Idli', 4, 100);
+INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source) VALUES (1, '2026-10-14T13:00', 'Mixed', 300, 0, 'camera');
+INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (2, 'Idli', 4, 100), (2, 'Unknown dish', 1, 100);
+INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source) VALUES (1, '2026-10-14T19:00', 'Glasses', 100, 40, 'glasses');
+INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (3, 'Idli', 4, 60);
+""")
+    old.commit()
+    old.close()
+    app = create_app(path, today=TODAY, meals_root=os.path.join(d, "meals"))
+    idli = next(f for f in load_foods(app.config["FOODS"]) if f["name"].lower() == "idli")
+    with app.app_context():
+        rows = app.db().execute("SELECT name, grams, kcal, carbs_g, fat_g, protein_g FROM meal_items ORDER BY id").fetchall()
+    assert rows[0]["grams"] == 200 and rows[0]["kcal"] == nutrition(idli, 200)["kcal"] and rows[0]["carbs_g"] is not None
+    assert rows[0]["protein_g"] == 4
+    typical = sum(f["serving_g"] for f in load_foods(app.config["FOODS"])) / len(load_foods(app.config["FOODS"]))
+    assert rows[1]["grams"] == nutrition(idli, 300 * idli["serving_g"] / (idli["serving_g"] + typical))["grams"]
+    assert rows[2]["kcal"] is None
+    assert rows[3]["grams"] == nutrition(idli, idli["serving_g"])["grams"]
 
 
 def test_three_served_captures_are_dashboard_entries():

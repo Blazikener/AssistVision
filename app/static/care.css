@@ -92,3 +92,23 @@ footer{max-width:1040px;margin:0 auto;padding:0 24px 32px;font-size:13px}
 .form textarea,.form select{font:inherit;color:var(--ink);padding:9px 12px;border:1px solid #dde1e5;border-radius:10px;background:#fff;min-height:44px}
 .form textarea{resize:vertical}
 .capture-detail-meal a,.panel p a{color:var(--accent)}
+.goals{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0 12px}
+.goal{background:var(--card);border-radius:14px;padding:14px 16px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.goal-label{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.goal-value{white-space:nowrap}.goal-value .big{font-size:28px;margin-top:4px;display:inline-block}
+.bar{height:8px;border-radius:999px;background:#eef0f3;overflow:hidden;margin:8px 0 6px}.bar span{display:block;height:100%;background:var(--accent);border-radius:999px}
+.goal-protein_g .bar span{background:#3d7fb8}.goal-carbs_g .bar span{background:#d39b2a}.goal-fat_g .bar span{background:#b8613d}
+.small-note{font-size:13px}
+.daynav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
+.daynav input{font:inherit;padding:8px 10px;border:1px solid #dde1e5;border-radius:10px;background:#fff}
+.entry-head{align-items:center;justify-content:flex-start}.entry-time{font-size:13px;color:var(--muted)}
+.entry-title{font-weight:600;font-size:16px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.chip{font-size:13px;padding:2px 10px;border-radius:999px;background:var(--accent2);color:var(--accent);white-space:nowrap}
+section.panel{margin-bottom:12px}
+.empty{background:var(--card);border-radius:14px;padding:24px;text-align:center}
+.goalset{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:8px;border:1px solid var(--line);border-radius:12px;padding:12px}
+.goalset legend{font-size:14px;padding:0 6px}
+.head .row{flex-wrap:wrap;justify-content:flex-end}
+@media (max-width:760px){.goals{grid-template-columns:1fr 1fr}.goal-value .big{font-size:24px}.tiles{grid-template-columns:repeat(3,1fr)}.tiles .big{font-size:22px}
+  .head .row{justify-content:flex-start}.top{flex-wrap:wrap;gap:8px}}
+@media (max-width:760px){.panel .list{min-width:620px}.scroll .list{min-width:560px}.panel{padding:14px}}
