@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Capture · AssistVision Care{% endblock %}
 {% block body %}
-<a class="back" href="{{ url_for('home') }}">← All people</a>
-<h1>Capture a plate</h1>
-<p class="lead">Aim at the plate, then take one burst when the meal is served and one when it is cleared. Turn the head (or move the camera) slowly across the plate while the burst runs.</p>
+<a class="back" href="{{ url_for('home') }}">← Dashboard</a>
+<h1>Capture a meal</h1>
+<p class="lead">Capture once when the food is served. Food, quantity and nutrition are analysed automatically; a leftovers photo is optional.</p>
 <div class="tabs">
   <button class="tab on" data-src="glasses">Camera glasses</button>
   <button class="tab" data-src="webcam">This computer's camera</button>
@@ -19,7 +19,7 @@
   </section>
   <section class="panel">
     <div id="glassesSettings">
-      <label>Glasses address (IP shown on the serial monitor, or hostname)
+      <label>Glasses address
         <input id="glassesHost" value="{{ glasses }}" placeholder="192.168.1.42"></label>
       <button class="btn ghost" id="saveHost" type="button">Connect</button>
       <p class="muted small" id="glassesInfo"></p>
@@ -27,17 +27,14 @@
     <div id="webcamSettings" class="hidden">
       <label>Camera <select id="webcamSelect"></select></label>
     </div>
-    <label>Meal id <input id="mealId"></label>
-    <label>Resident <select id="resident"><option value="">–</option>{% for r in residents %}<option value="{{ r.id }}">{{ r.name }}</option>{% endfor %}</select></label>
-    <label>What was served (optional) <input id="label" placeholder="e.g. rice, dal, beans"></label>
-    <div class="phase">
-      <label><input type="radio" name="phase" value="served" checked> Served</label>
-      <label><input type="radio" name="phase" value="cleared"> Cleared</label>
-    </div>
-    <button class="btn" id="burstBtn" type="button">Take burst ({{ burst_frames }} frames)</button>
+    <label>Meal label (optional) <input id="label" placeholder="e.g. rice, dal, beans"></label>
+    <button class="btn capture-action" id="captureGlasses" type="button">Capture &amp; analyse</button>
+    <button class="btn capture-action hidden" id="captureWebcam" type="button">Capture &amp; analyse</button>
     <p class="muted small" id="burstMsg"></p>
+    <button class="btn ghost hidden" id="leftovers" type="button">Add leftovers photo (optional)</button>
   </section>
 </div>
+<section class="panel hidden" id="analysisCard" aria-live="polite"></section>
 <h3>Saved captures</h3>
 <p class="muted">Stored on this computer: photos in <code>{{ store }}</code>, one row per burst in the app database.</p>
 <div id="captures">{% include "_captures.html" %}</div>
@@ -48,21 +45,119 @@
   const FRAMES = {{ burst_frames }}, GAP_MS = {{ burst_gap_ms }};
   const $ = id => document.getElementById(id);
   const img = $("glassesFeed"), video = $("webcamFeed"), msg = $("feedMsg");
-  let src = "glasses", stream = null, polling = false, busy = false;
+  let src = "glasses", stream = null, polling = false, busy = false, activeMealId = "", activeLabel = "";
+  let latestId = "";
 
   const say = (text, err) => { msg.textContent = text || ""; msg.classList.toggle("err", !!err); };
-  const d = new Date(), hour = d.getHours(), pad = n => String(n).padStart(2, "0");
-  const qs = new URLSearchParams(location.search);
-  // Default id: date-meal-resident, so two residents' plates at the same meal don't collide.
-  const defaultId = () => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-` +
-    (hour < 11 ? "breakfast" : hour < 16 ? "lunch" : "dinner") + ($("resident").value ? "-r" + $("resident").value : "");
-  let autoId = !qs.get("meal_id");
-  $("mealId").value = qs.get("meal_id") || defaultId();
-  $("mealId").oninput = () => { autoId = false; };
-  $("resident").onchange = () => { if (autoId) $("mealId").value = defaultId(); };
-  if (qs.get("phase")) document.querySelector(`input[value=${qs.get("phase")}]`).checked = true;
+  const pad = n => String(n).padStart(2, "0");
+  const stamp = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  function newMealId() {
+    let d = new Date(), id = stamp(d);
+    if (id <= latestId) {
+      const m = latestId.match(/^(\d{4})-(\d\d)-(\d\d)-(\d\d)(\d\d)(\d\d)$/);
+      d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6] + 1);
+      id = stamp(d);
+    }
+    latestId = id;
+    return id;
+  }
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+  function renderResult(capture) {
+    const card = $("analysisCard"), analysis = capture && capture.analysis;
+    card.replaceChildren();
+    card.classList.remove("hidden");
+    const heading = element("div", activeLabel || capture.label || capture.meal_id, "row");
+    const title = element("h2", "Capture result");
+    heading.prepend(title);
+    card.append(heading);
+    const thumb = capture.served && capture.served.thumb;
+    if (thumb) {
+      const photo = element("img");
+      photo.src = thumb;
+      photo.alt = "Served meal";
+      photo.className = "capture-thumb";
+      card.append(photo);
+    }
+    let status = "Identifying food…";
+    if (analysis) {
+      status = ({identifying: "Identifying food…", identified: "Calculating quantity and nutrition…",
+        analysing: "Analysing leftovers…", done: "Analysis complete", unavailable: "Food identification unavailable"})
+        [analysis.status] || analysis.status;
+      if (analysis.error) status += ` — ${analysis.error}`;
+    }
+    card.append(element("p", status, "muted"));
+    if (analysis && analysis.foods && analysis.foods.length) {
+      const pills = element("div", null, "foods");
+      analysis.foods.forEach(food => pills.append(element("span",
+        `${food.name} ${Math.round((food.score || 0) * 100)}%`, "food")));
+      card.append(pills);
+    }
+    if (analysis && analysis.items && analysis.items.length) {
+      const table = element("table", null, "list");
+      table.innerHTML = "<thead><tr><th>Food</th><th class=num>Grams</th><th class=num>kcal</th><th class=num>Protein</th>" +
+        "<th class=num>Carbs</th><th class=num>Fat</th><th>Quantity</th></tr></thead>";
+      const body = element("tbody");
+      analysis.items.forEach(item => {
+        const row = element("tr");
+        const quantity = item.quantity === "mat" ? "measured (mat)" :
+          item.quantity === "plate" ? "estimated (plate)" : "typical serving";
+        row.append(element("td", item.name));
+        [[item.grams, " g"], [item.kcal, ""], [item.protein_g, " g"], [item.carbs_g, " g"], [item.fat_g, " g"]]
+          .forEach(([value, unit]) => row.append(element("td", value == null ? "—" : value + unit, "num")));
+        const tag = element("td"); tag.append(element("span", quantity, "tag")); row.append(tag);
+        body.append(row);
+      });
+      const totalRow = element("tr", null, "muted");
+      totalRow.append(element("td", "Total"));
+      [[analysis.grams, " g"], [analysis.kcal, ""], [analysis.protein_g, " g"], [analysis.carbs_g, " g"], [analysis.fat_g, " g"]]
+        .forEach(([value, unit]) => totalRow.append(element("td", value == null ? "—" : value + unit, "num")));
+      totalRow.append(element("td"));
+      body.append(totalRow);
+      table.append(body);
+      const scroll = element("div", null, "scroll");
+      scroll.append(table);
+      card.append(scroll);
+    }
+    if (analysis && analysis.method) {
+      card.append(element("p", analysis.method === "mat" ? "Quantity measured with the marker mat." :
+        analysis.method === "plate" ? "Quantity estimated from the plate outline." : "Quantity estimated from typical servings.",
+        "muted small"));
+    }
+    const actions = element("div", null, "row");
+    const open = element("a", "Open entry", "btn ghost");
+    open.href = `/capture/m/${encodeURIComponent(capture.meal_id)}`;
+    actions.append(open);
+    card.append(actions);
+  }
+  async function refreshCaptures() {
+    $("captures").innerHTML = await (await fetch("{{ url_for('capture_table') }}")).text();
+  }
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function pollResult(mealId) {
+    const until = Date.now() + 90000;
+    while (Date.now() < until) {
+      try {
+        const response = await fetch("{{ url_for('api_captures') }}");
+        const captures = await response.json();
+        const capture = captures.find(row => row.meal_id === mealId);
+        if (capture) {
+          renderResult(capture);
+          await refreshCaptures();
+          if (capture.analysis && ["done", "error", "unavailable"].includes(capture.analysis.status)) {
+            $("burstMsg").textContent = capture.analysis.status === "done" ? "Saved to the dashboard." : "Analysis finished with a problem; see below.";
+            return;
+          }
+        }
+      } catch (_) {}
+      await sleep(2000);
+    }
+  }
 
-  // Glasses: poll one JPEG at a time through the app (/capture/glasses/frame).
   function nextGlassesFrame() {
     if (src !== "glasses") { polling = false; return; }
     polling = true;
@@ -70,100 +165,116 @@
   }
   img.onload = () => { say(""); setTimeout(nextGlassesFrame, busy ? 1000 : 150); };
   img.onerror = () => {
-    say("Glasses not reachable at " + $("glassesHost").value + ". Check they are powered, on the same Wi-Fi, and the address is right. Retrying…", true);
+    say("Glasses not reachable at " + $("glassesHost").value + ". Check the address and connection. Retrying…", true);
     setTimeout(nextGlassesFrame, 2000);
   };
   async function glassesStatus() {
     try {
-      const r = await fetch("{{ url_for('glasses_status') }}"), j = await r.json();
-      $("glassesInfo").textContent = j.ok
-        ? `Connected: ${j.firmware}, sensor ${j.sensor || "?"}, ${j.framesize} q${j.jpeg_quality}, Wi-Fi ${j.rssi ?? "?"} dBm`
-        : "Not connected: " + j.error;
-    } catch (e) { $("glassesInfo").textContent = "Not connected: " + e; }
+      const response = await fetch("{{ url_for('glasses_status') }}"), status = await response.json();
+      $("glassesInfo").textContent = status.ok
+        ? `Connected: ${status.firmware}, sensor ${status.sensor || "?"}, ${status.framesize}`
+        : "Not connected: " + status.error;
+    } catch (error) { $("glassesInfo").textContent = "Not connected: " + error; }
   }
   $("saveHost").onclick = async () => {
-    const r = await fetch("{{ url_for('capture_settings') }}", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({glasses: $("glassesHost").value})});
-    if (!r.ok) { $("glassesInfo").textContent = (await r.json()).error; return; }
+    const response = await fetch("{{ url_for('capture_settings') }}", {method: "POST",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify({glasses: $("glassesHost").value})});
+    if (!response.ok) { $("glassesInfo").textContent = (await response.json()).error; return; }
     say("Connecting…"); glassesStatus(); if (!polling) nextGlassesFrame();
   };
 
-  // Webcam: getUserMedia (works on http://localhost or HTTPS only).
   async function startWebcam(deviceId) {
     stopWebcam();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      say("This browser blocks the camera on this address. Open the app at http://localhost:5000 (or over HTTPS).", true); return;
+      say("Open this page at localhost or HTTPS to use the camera.", true); return;
     }
-    say("Asking for camera permission…");
     try {
       stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {
         deviceId: deviceId ? {exact: deviceId} : undefined, width: {ideal: 1920}, height: {ideal: 1080}}});
       video.srcObject = stream; await video.play(); say("");
-      const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+      const cameras = (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === "videoinput");
       const active = stream.getVideoTracks()[0].getSettings().deviceId;
-      $("webcamSelect").innerHTML = cams.map((d, i) =>
-        `<option value="${d.deviceId}" ${d.deviceId === active ? "selected" : ""}>${d.label || "Camera " + (i + 1)}</option>`).join("");
-    } catch (e) {
-      const why = {NotAllowedError: "Camera permission was denied. Allow it in the browser's address bar and reload.",
-                   NotFoundError: "No camera found. Plug one in, or use the camera glasses tab.",
-                   NotReadableError: "The camera is in use by another app (Zoom, Teams, OBS…). Close it and reload."}[e.name];
-      say(why || "Could not start the camera: " + e.message, true);
+      $("webcamSelect").innerHTML = cameras.map((device, index) =>
+        `<option value="${device.deviceId}" ${device.deviceId === active ? "selected" : ""}>${device.label || "Camera " + (index + 1)}</option>`).join("");
+    } catch (error) {
+      say(error.name === "NotAllowedError" ? "Camera permission was denied." :
+        error.name === "NotFoundError" ? "No camera found." : "Could not start the camera: " + error.message, true);
     }
   }
-  function stopWebcam() { if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
-  $("webcamSelect").onchange = e => startWebcam(e.target.value);
-
-  function setSource(s) {
-    src = s;
-    document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t.dataset.src === s));
-    img.classList.toggle("hidden", s !== "glasses"); $("glassesSettings").classList.toggle("hidden", s !== "glasses");
-    video.classList.toggle("hidden", s !== "webcam"); $("webcamSettings").classList.toggle("hidden", s !== "webcam");
-    if (s === "webcam") startWebcam(); else { stopWebcam(); say("Connecting…"); glassesStatus(); if (!polling) nextGlassesFrame(); }
+  function stopWebcam() { if (stream) stream.getTracks().forEach(track => track.stop()); stream = null; }
+  $("webcamSelect").onchange = event => startWebcam(event.target.value);
+  function setSource(source) {
+    src = source;
+    document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("on", tab.dataset.src === source));
+    img.classList.toggle("hidden", source !== "glasses");
+    $("glassesSettings").classList.toggle("hidden", source !== "glasses");
+    $("captureGlasses").classList.toggle("hidden", source !== "glasses");
+    video.classList.toggle("hidden", source !== "webcam");
+    $("webcamSettings").classList.toggle("hidden", source !== "webcam");
+    $("captureWebcam").classList.toggle("hidden", source !== "webcam");
+    if (source === "webcam") startWebcam(); else {
+      stopWebcam(); say("Connecting…"); glassesStatus(); if (!polling) nextGlassesFrame();
+    }
   }
-  document.querySelectorAll(".tab").forEach(t => t.onclick = () => setSource(t.dataset.src));
+  document.querySelectorAll(".tab").forEach(tab => tab.onclick = () => setSource(tab.dataset.src));
 
-  const grab = () => new Promise(res => {
-    const c = document.createElement("canvas");
-    c.width = video.videoWidth; c.height = video.videoHeight;
-    c.getContext("2d").drawImage(video, 0, 0);
-    c.toBlob(res, "image/jpeg", 0.95);
+  const grab = () => new Promise(resolve => {
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0);
+    canvas.toBlob(resolve, "image/jpeg", 0.95);
   });
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-  $("burstBtn").onclick = async () => {
-    const phase = document.querySelector("input[name=phase]:checked").value, meal_id = $("mealId").value.trim();
-    const resident_id = $("resident").value, label = $("label").value.trim();
-    const out = $("burstMsg"), btn = $("burstBtn");
-    btn.disabled = busy = true; $("thumbs").innerHTML = "";
+  async function capture(phase) {
+    if (busy) return;
+    if (phase === "served") {
+      activeMealId = newMealId();
+      activeLabel = $("label").value.trim();
+      $("leftovers").classList.remove("hidden");
+      renderResult({meal_id: activeMealId, label: activeLabel, analysis: null});
+    }
+    if (!activeMealId) return;
+    const mealId = activeMealId, label = activeLabel, output = $("burstMsg");
+    const button = src === "glasses" ? $("captureGlasses") : $("captureWebcam");
+    button.disabled = busy = true;
+    $("thumbs").replaceChildren();
     try {
-      let r;
+      let response;
       if (src === "glasses") {
-        out.textContent = "Burst running on the glasses: turn slowly across the plate…";
-        r = await fetch("{{ url_for('glasses_burst') }}", {method: "POST", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({meal_id, phase, resident_id, label})});
+        output.textContent = phase === "served" ? "Capturing served food… turn slowly across the plate." :
+          "Capturing leftovers… turn slowly across the plate.";
+        response = await fetch("{{ url_for('glasses_burst') }}", {method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({meal_id: mealId, phase, label})});
       } else {
         if (!stream || !video.videoWidth) throw new Error("camera is not running");
-        const fd = new FormData();
-        fd.append("meal_id", meal_id); fd.append("phase", phase); fd.append("resident_id", resident_id); fd.append("label", label); fd.append("framesize", video.videoWidth + "x" + video.videoHeight);
-        for (let i = 0; i < FRAMES; i++) {
-          out.textContent = `Frame ${i + 1}/${FRAMES}: move slowly across the plate…`;
-          fd.append("frames", await grab(), `frame_${String(i).padStart(2, "0")}.jpg`);
+        const form = new FormData();
+        form.append("meal_id", mealId); form.append("phase", phase); form.append("label", label);
+        form.append("framesize", video.videoWidth + "x" + video.videoHeight);
+        for (let index = 0; index < FRAMES; index++) {
+          output.textContent = `Frame ${index + 1}/${FRAMES}: move slowly across the plate…`;
+          form.append("frames", await grab(), `frame_${String(index).padStart(2, "0")}.jpg`);
           await sleep(GAP_MS);
         }
-        out.textContent = "Saving…";
-        r = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: fd});
+        response = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: form});
       }
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error);
-      out.textContent = `Saved ${j.meta.frames} frames to ${j.folder}` +
-        (phase === "served" ? ". Take the cleared burst after the meal." : ".");
-      $("thumbs").innerHTML = j.frames.map(u => `<img src="${u}" alt="">`).join("");
-      if (phase === "served") document.querySelector("input[value=cleared]").checked = true;
-      $("captures").innerHTML = await (await fetch("{{ url_for('capture_table') }}")).text();
-    } catch (e) { out.textContent = "Burst failed: " + e.message; }
-    btn.disabled = busy = false;
-  };
-
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error);
+      output.textContent = phase === "served" ? "Saved. Identifying food and calculating nutrition…" :
+        "Saved. Updating the existing entry from leftovers…";
+      $("thumbs").innerHTML = (result.frames || []).map(url => `<img src="${url}" alt="Captured frame">`).join("");
+      await refreshCaptures();
+      renderResult({meal_id: mealId, label, served: {thumb: (result.frames || [])[Math.floor((result.frames || []).length / 2)]},
+        analysis: {status: phase === "served" ? "identifying" : "analysing"}});
+      pollResult(mealId);
+    } catch (error) {
+      output.textContent = "Capture failed: " + error.message;
+    } finally {
+      button.disabled = busy = false;
+    }
+  }
+  $("captureGlasses").onclick = () => capture("served");
+  $("captureWebcam").onclick = () => capture("served");
+  $("leftovers").onclick = () => capture("cleared");
   setSource("glasses");
 })();
 </script>

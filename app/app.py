@@ -1,15 +1,16 @@
-"""AssistVision Care: companion app for the meal-intake rig.
+"""AssistVision Care: companion app for recording meal intake.
 
 One page per older adult for family members and the doctor: what was served,
 how much was eaten, the two-week trend, low-intake alerts and a printable
-weekly report. The rig posts each cleared plate to /api/meals.
+weekly report. A served-photo capture is recorded automatically; a leftovers
+photo can update the same meal later.
 
-    python app/app.py --seed      # demo data (fictional residents), then serve on :5000
+    python app/app.py --seed      # one fictional demo resident, then serve on :5000
     python app/app.py             # serve existing data
     python app/app.py --glasses 192.168.1.42   # camera glasses address for the Capture page
 
 The Capture page (/capture) shows a live feed from the camera glasses or from
-this computer's webcam and saves served/cleared bursts to data/meals/<id>/<phase>/.
+this computer's webcam and saves served/optional-leftovers bursts to data/meals/<id>/<phase>/.
 
 Prototype: notifications are recorded in the app, not sent (no SMS/email
 provider is configured).
@@ -17,12 +18,16 @@ provider is configured).
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import os
 import json
+import math
 import random
 import re
 import shutil
 import sqlite3
+import threading
 import urllib.error
 import sys
 from datetime import date, datetime, timedelta
@@ -56,15 +61,42 @@ CREATE TABLE IF NOT EXISTS meals (id INTEGER PRIMARY KEY, resident_id INTEGER NO
 CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY, resident_id INTEGER NOT NULL, created TEXT NOT NULL,
   message TEXT NOT NULL, notified TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meal_items (id INTEGER PRIMARY KEY, meal_id INTEGER NOT NULL, name TEXT NOT NULL,
-  protein_g REAL NOT NULL, eaten_pct REAL NOT NULL);
+  protein_g REAL NOT NULL, eaten_pct REAL NOT NULL, grams REAL, kcal REAL, carbs_g REAL, fat_g REAL, quantity TEXT);
 CREATE TABLE IF NOT EXISTS captures (id INTEGER PRIMARY KEY, meal_id TEXT NOT NULL, phase TEXT NOT NULL,
   resident_id INTEGER, label TEXT, created TEXT NOT NULL, frames INTEGER NOT NULL, source TEXT NOT NULL,
   framesize TEXT, sensor TEXT, folder TEXT NOT NULL, UNIQUE (meal_id, phase));
+CREATE TABLE IF NOT EXISTS analyses (meal_id TEXT PRIMARY KEY, updated TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('identifying', 'identified', 'analysing', 'done', 'error', 'unavailable')),
+  foods TEXT, items TEXT, method TEXT, eaten_pct REAL, protein_g REAL, error TEXT,
+  kcal REAL, carbs_g REAL, fat_g REAL, grams REAL);
 """
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 MEAL_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 GLASSES_ERRORS = (OSError, urllib.error.URLError, ValueError, KeyError, glasses_client.GlassesError)
+
+
+def csv_safe(value):
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
+def load_foods(path: str) -> list[dict]:
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return [{"name": row["name"].strip(), **{
+            key: float(row[key]) for key in
+            ("serving_g", "g_per_cm2", "kcal_100g", "protein_100g", "carbs_100g", "fat_100g")}}
+                for row in csv.DictReader(f) if row.get("name", "").strip()]
+
+
+def nutrition(food: dict, grams: float) -> dict:
+    grams = max(5, int(math.floor(float(grams) / 5 + 0.5)) * 5)
+    scale = grams / 100
+    return {"grams": grams, "kcal": round(food["kcal_100g"] * scale),
+            "protein_g": round(food["protein_100g"] * scale, 1),
+            "carbs_g": round(food["carbs_100g"] * scale, 1),
+            "fat_g": round(food["fat_100g"] * scale, 1)}
 
 
 def create_app(db_path: str | None = None, today: date | None = None, meals_root: str | None = None,
@@ -74,6 +106,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     app.config["TODAY"] = today
     app.config["MEALS"] = meals_root or os.environ.get("MEALS_ROOT", os.path.join(ROOT, "data", "meals"))
     app.config["GLASSES"] = glasses or os.environ.get("GLASSES_HOST", "assistvision-glasses.local")
+    app.config["FOODS"] = os.environ.get("FOODS_CSV", os.path.join(ROOT, "data", "foods.csv"))
+    app.config["ANALYSE"] = os.environ.get("ANALYSE", "thread")
 
     def db():
         if "db" not in g:
@@ -84,6 +118,21 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 g.db.execute("ALTER TABLE residents ADD COLUMN weight_kg REAL")
             except sqlite3.OperationalError:
                 pass
+            try:  # databases made before capture-to-meal recording
+                g.db.execute("ALTER TABLE meals ADD COLUMN capture_id TEXT")
+            except sqlite3.OperationalError:
+                pass
+            for table, column in (("meal_items", "grams REAL"), ("meal_items", "kcal REAL"),
+                                  ("meal_items", "carbs_g REAL"), ("meal_items", "fat_g REAL"),
+                                  ("meal_items", "quantity TEXT"),
+                                  ("analyses", "kcal REAL"), ("analyses", "carbs_g REAL"),
+                                  ("analyses", "fat_g REAL"), ("analyses", "grams REAL")):
+                try:
+                    g.db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+                except sqlite3.OperationalError:
+                    pass
+            g.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS meals_capture ON meals(capture_id) "
+                         "WHERE capture_id IS NOT NULL")
         return g.db
 
     @app.teardown_appcontext
@@ -144,16 +193,28 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 "alert": protein_gap_alert(done, r["weight_kg"]),
                 "most_left": most_left([i for d in week for i in d["items"]])}
 
-    def record_meal(rid, served_at, label, served_g, left_g, source, items=None):
+    def save_low_intake_alert(r, before, created):
+        alert = low_intake_alert(meals_of(r["id"])[0], r["low_pct"], r["streak"])
+        if alert and not before:
+            who = [c["name"] for c in db().execute("SELECT name FROM contacts WHERE resident_id = ?", (r["id"],))]
+            msg = f"{r['name']} ate under {r['low_pct']:.0f}% of the last {alert['meals']} meals (average {alert['mean_eaten_pct']:.0f}%)."
+            db().execute("INSERT INTO alerts (resident_id, created, message, notified) VALUES (?,?,?,?)",
+                         (r["id"], created, msg, ", ".join(who)))
+        return alert
+
+    def record_meal(rid, served_at, label, served_g, left_g, source, items=None, capture_id=None):
         r = resident(rid)
         before = low_intake_alert(meals_of(rid)[0], r["low_pct"], r["streak"])
         prev = db().execute("SELECT max(served_at) FROM meals WHERE resident_id = ?", (rid,)).fetchone()[0]
         p_before = protein_gap_alert(protein_days(rid, prev[:10]), r["weight_kg"]) if prev else None
-        mid = db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source) "
-                           "VALUES (?,?,?,?,?,?)", (rid, served_at, label, served_g, left_g, source)).lastrowid
+        mid = db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source, capture_id) "
+                           "VALUES (?,?,?,?,?,?,?)",
+                           (rid, served_at, label, served_g, left_g, source, capture_id)).lastrowid
         for it in items or []:
-            db().execute("INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (?,?,?,?)",
-                         (mid, it["name"], it["protein_g"], it["eaten_pct"]))
+            db().execute("INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct, grams, kcal, carbs_g, fat_g, quantity) "
+                         "VALUES (?,?,?,?,?,?,?,?,?)",
+                         (mid, it["name"], it["protein_g"], it["eaten_pct"], it.get("grams"), it.get("kcal"),
+                          it.get("carbs_g"), it.get("fat_g"), it.get("quantity")))
         p_alert = protein_gap_alert(protein_days(rid, served_at[:10]), r["weight_kg"])
         if p_alert and not p_before:
             who = [c["name"] for c in db().execute("SELECT name FROM contacts WHERE resident_id = ?", (rid,))]
@@ -166,29 +227,356 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 msg += " Most of each dish was eaten, so the menu itself is short on protein."
             db().execute("INSERT INTO alerts (resident_id, created, message, notified) VALUES (?,?,?,?)",
                          (rid, served_at, msg, ", ".join(who)))
-        alert = low_intake_alert(meals_of(rid)[0], r["low_pct"], r["streak"])
-        if alert and not before:
-            who = [c["name"] for c in db().execute("SELECT name FROM contacts WHERE resident_id = ?", (rid,))]
-            msg = f"{r['name']} ate under {r['low_pct']:.0f}% of the last {alert['meals']} meals (average {alert['mean_eaten_pct']:.0f}%)."
-            db().execute("INSERT INTO alerts (resident_id, created, message, notified) VALUES (?,?,?,?)",
-                         (rid, served_at, msg, ", ".join(who)))
+        alert = save_low_intake_alert(r, before, served_at)
         db().commit()
         return meal_intake(served_g, left_g), alert
 
+    def records_sql(args):
+        filters = {key: str(args.get(key, "") or "") for key in ("resident", "source", "q", "from", "to")}
+        try:
+            page = max(1, int(args.get("page", 1)))
+        except (TypeError, ValueError):
+            page = 1
+        filters["page"] = page
+        where, params, resident_id = [], [], None
+        if filters["resident"]:
+            try:
+                resident_id = int(filters["resident"])
+            except ValueError:
+                resident_id = None
+            if resident_id is not None:
+                where.append("m.resident_id = ?")
+                params.append(resident_id)
+        if filters["source"]:
+            where.append("m.source = ?")
+            params.append(filters["source"])
+        if filters["q"]:
+            term = filters["q"].replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            where.append("lower(COALESCE(m.label, '')) LIKE lower(?) ESCAPE '!'")
+            params.append(f"%{term}%")
+        for key, op in (("from", ">="), ("to", "<=")):
+            try:
+                value = date.fromisoformat(filters[key])
+                if value.isoformat() == filters[key]:
+                    where.append(f"substr(m.served_at, 1, 10) {op} ?")
+                    params.append(value.isoformat())
+            except ValueError:
+                pass
+        return (" WHERE " + " AND ".join(where) if where else ""), params, filters, resident_id
+
+    def records_meals(where, params, limit=None, offset=0):
+        query = ("SELECT m.*, r.name AS resident, r.low_pct FROM meals m "
+                 "JOIN residents r ON r.id = m.resident_id" + where + " ORDER BY m.served_at DESC, m.id DESC")
+        values = list(params)
+        if limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            values.extend((limit, offset))
+        rows = db().execute(query, values).fetchall()
+        ids = [row["id"] for row in rows]
+        items = {}
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            for row in db().execute(f"SELECT * FROM meal_items WHERE meal_id IN ({marks}) ORDER BY id", ids):
+                entry = items.setdefault(row["meal_id"], {"names": [], "details": [], "totals": {}})
+                name = row["name"]
+                entry["names"].append(f"{name} {row['grams']:g} g" if row["grams"] is not None else name)
+                entry["details"].append(dict(row))
+                for key in ("kcal", "protein_g", "carbs_g", "fat_g"):
+                    value = row[key]
+                    if value is not None:
+                        entry["totals"][key] = entry["totals"].get(key, 0) + value
+        result = []
+        for row in rows:
+            intake = meal_intake(row["served_g"], row["left_g"])
+            pct = intake.get("eaten_pct")
+            result.append({"id": row["id"], "served_at": row["served_at"], "resident_id": row["resident_id"],
+                           "resident": row["resident"], "label": row["label"], "served_g": row["served_g"],
+                           "left_g": row["left_g"], "eaten_pct": pct, "source": row["source"],
+                           "capture_id": row["capture_id"], "low": pct is not None and pct < row["low_pct"],
+                           "items": items.get(row["id"], {}).get("names", []),
+                           "item_details": items.get(row["id"], {}).get("details", []),
+                           **{key: items.get(row["id"], {}).get("totals", {}).get(key)
+                              for key in ("kcal", "protein_g", "carbs_g", "fat_g")}})
+        return result
+
+    def records_context(args):
+        where, params, filters, resident_id = records_sql(args)
+        total = db().execute("SELECT COUNT(*) FROM meals m" + where, params).fetchone()[0]
+        per_page = 50
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = filters["page"]
+        meals = records_meals(where, params, per_page, (page - 1) * per_page)
+        start = (now() - timedelta(days=6)).isoformat()
+        tiles = {
+            "residents": db().execute("SELECT COUNT(*) FROM residents").fetchone()[0],
+            "meals_total": db().execute("SELECT COUNT(*) FROM meals").fetchone()[0],
+            "meals_today": db().execute("SELECT COUNT(*) FROM meals WHERE substr(served_at, 1, 10) = ?",
+                                        (now().isoformat(),)).fetchone()[0],
+            "eaten_pct_7d": db().execute(
+                "SELECT 100.0 * SUM(served_g - left_g) / NULLIF(SUM(served_g), 0) FROM meals "
+                "WHERE substr(served_at, 1, 10) >= ? AND substr(served_at, 1, 10) <= ?",
+                (start, now().isoformat())).fetchone()[0],
+            "alerts_7d": db().execute("SELECT COUNT(*) FROM alerts WHERE substr(created, 1, 10) >= ?",
+                                      (start,)).fetchone()[0],
+            "captures": len(capture_rows()),
+            "alerting": [{"id": row["id"], "name": row["name"]}
+                         for row in db().execute("SELECT * FROM residents ORDER BY name")
+                         if summary(row)["alert"] is not None],
+        }
+        alert_where, alert_params = (" WHERE a.resident_id = ?", [resident_id]) if resident_id is not None else ("", [])
+        alerts = [dict(row) for row in db().execute(
+            "SELECT a.created, a.resident_id, r.name AS resident, a.message, a.notified "
+            "FROM alerts a JOIN residents r ON r.id = a.resident_id" + alert_where +
+            " ORDER BY a.created DESC, a.id DESC LIMIT 50", alert_params)]
+        return {"filters": filters, "tiles": tiles, "meals": meals, "total": total, "page": page,
+                "pages": pages, "per_page": per_page, "alerts": alerts,
+                "captures": capture_rows(resident_id), "residents": [dict(r) for r in
+                    db().execute("SELECT id, name FROM residents ORDER BY name")],
+                "sources": [row[0] for row in db().execute(
+                    "SELECT DISTINCT source FROM meals ORDER BY source")],
+                "updated": datetime.now().strftime("%H:%M:%S")}
+
+    def profile_id():
+        row = db().execute("SELECT id FROM residents ORDER BY id LIMIT 1").fetchone()
+        if row:
+            return row["id"]
+        rid = db().execute("INSERT INTO residents (name, low_pct, streak) VALUES ('Me', 50, 3)").lastrowid
+        db().commit()
+        return rid
+
+    app.profile_id = profile_id
+
     @app.get("/")
     def home():
-        cards = [summary(r) for r in db().execute("SELECT * FROM residents ORDER BY name")]
-        return render_template("home.html", cards=cards, today=now())
+        return redirect(url_for("dashboard", rid=profile_id()))
+
+    @app.get("/records")
+    def records():
+        return render_template("records.html", today=now(), rec=records_context(request.args))
+
+    @app.get("/records/data")
+    def records_data():
+        return render_template("_records.html", rec=records_context(request.args))
+
+    @app.get("/api/records")
+    def api_records():
+        return jsonify(records_context(request.args))
+
+    @app.get("/records/meals.csv")
+    def records_meals_csv():
+        where, params, _filters, _resident_id = records_sql(request.args)
+        meals = records_meals(where, params)
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(csv_safe(value) for value in (
+            "id", "served_at", "resident", "label", "served_g", "left_g", "eaten_pct", "kcal",
+            "protein_g", "carbs_g", "fat_g", "source", "capture_id", "items"))
+        for meal in meals:
+            writer.writerow(csv_safe(value) for value in (
+                meal["id"], meal["served_at"], meal["resident"], meal["label"], meal["served_g"],
+                meal["left_g"], meal["eaten_pct"], meal["kcal"], meal["protein_g"], meal["carbs_g"],
+                meal["fat_g"], meal["source"], meal["capture_id"],
+                ";".join(meal["items"])))
+        return Response(output.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=meals.csv"})
+
+    @app.get("/records/captures.csv")
+    def records_captures_csv():
+        sync_captures()
+        rows = db().execute("SELECT c.meal_id, c.phase, r.name AS resident, c.label, c.created, c.frames, "
+                            "c.source, c.framesize, c.sensor, c.folder FROM captures c "
+                            "LEFT JOIN residents r ON r.id = c.resident_id ORDER BY c.created DESC").fetchall()
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(csv_safe(value) for value in (
+            "meal_id", "phase", "resident", "label", "created", "frames", "source", "framesize", "sensor", "folder"))
+        for row in rows:
+            writer.writerow(csv_safe(value) for value in row)
+        return Response(output.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=captures.csv"})
+
+    def resident_form_values():
+        f = request.form
+        name = f.get("name", "").strip()
+        if not name:
+            return None
+        try:
+            age = int(f["age"]) if f.get("age", "").strip() else None
+            weight = float(f["weight_kg"]) if f.get("weight_kg", "").strip() else None
+            low_pct = min(100.0, max(1.0, float(f.get("low_pct") or 50)))
+            streak = min(10, max(1, int(f.get("streak") or 3)))
+        except (TypeError, ValueError):
+            abort(400)
+        return name, age, weight, f.get("notes", "").strip(), low_pct, streak
+
+    @app.get("/residents/new")
+    def resident_new():
+        return render_template("resident_form.html", today=now(), r=None, contacts=[], action=url_for("residents_create"))
+
+    @app.post("/residents")
+    def residents_create():
+        values = resident_form_values()
+        if values is None:
+            abort(400)
+        rid = db().execute("INSERT INTO residents (name, age, weight_kg, notes, low_pct, streak) "
+                           "VALUES (?,?,?,?,?,?)", values).lastrowid
+        db().commit()
+        return redirect(url_for("dashboard", rid=rid))
+
+    @app.get("/r/<int:rid>/edit")
+    def resident_edit(rid):
+        r = resident(rid)
+        contacts = db().execute("SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,)).fetchall()
+        return render_template("resident_form.html", today=now(), r=r, contacts=contacts,
+                               action=url_for("resident_edit_save", rid=rid))
+
+    @app.post("/r/<int:rid>/edit")
+    def resident_edit_save(rid):
+        resident(rid)
+        values = resident_form_values()
+        if values is None:
+            abort(400)
+        db().execute("UPDATE residents SET name = ?, age = ?, weight_kg = ?, notes = ?, low_pct = ?, streak = ? "
+                     "WHERE id = ?", (*values, rid))
+        db().commit()
+        return redirect(url_for("dashboard", rid=rid))
+
+    @app.post("/r/<int:rid>/contacts")
+    def resident_contact_add(rid):
+        resident(rid)
+        name, role = request.form.get("name", "").strip(), request.form.get("role", "")
+        if not name or role not in ("family", "doctor"):
+            abort(400)
+        db().execute("INSERT INTO contacts (resident_id, name, role, reach) VALUES (?,?,?,?)",
+                     (rid, name, role, request.form.get("reach", "").strip() or None))
+        db().commit()
+        return redirect(url_for("resident_edit", rid=rid))
+
+    @app.post("/r/<int:rid>/contacts/<int:cid>/delete")
+    def resident_contact_delete(rid, cid):
+        resident(rid)
+        db().execute("DELETE FROM contacts WHERE id = ? AND resident_id = ?", (cid, rid))
+        db().commit()
+        return redirect(url_for("resident_edit", rid=rid))
+
+    @app.post("/r/<int:rid>/delete")
+    def resident_delete(rid):
+        resident(rid)
+        d = db()
+        d.execute("DELETE FROM meal_items WHERE meal_id IN (SELECT id FROM meals WHERE resident_id = ?)", (rid,))
+        d.execute("DELETE FROM meals WHERE resident_id = ?", (rid,))
+        d.execute("DELETE FROM alerts WHERE resident_id = ?", (rid,))
+        d.execute("DELETE FROM contacts WHERE resident_id = ?", (rid,))
+        d.execute("UPDATE captures SET resident_id = NULL WHERE resident_id = ?", (rid,))
+        d.execute("DELETE FROM residents WHERE id = ?", (rid,))
+        d.commit()
+        return redirect(url_for("home"))
+
+    @app.post("/demo")
+    def load_demo():
+        if db().execute("SELECT 1 FROM meals LIMIT 1").fetchone():
+            return "", 409
+        me = db().execute("SELECT id FROM residents WHERE name = 'Me' ORDER BY id LIMIT 1").fetchone()
+        if me:
+            db().execute("DELETE FROM contacts WHERE resident_id = ?", (me["id"],))
+            db().execute("DELETE FROM residents WHERE id = ?", (me["id"],))
+            db().commit()
+        seed(app, now())
+        return redirect(url_for("home"))
 
     @app.get("/r/<int:rid>")
     def dashboard(rid):
         r = resident(rid)
-        s = summary(r)
-        today_meals = [m for m in s["meals"] if m["served_at"][:10] == now().isoformat()]
-        contacts = db().execute("SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,)).fetchall()
-        alerts = db().execute("SELECT * FROM alerts WHERE resident_id = ? ORDER BY created DESC LIMIT 5", (rid,)).fetchall()
-        return render_template("dashboard.html", s=s, r=r, today_meals=today_meals, contacts=contacts, alerts=alerts,
-                               today=now(), recent=list(reversed(s["meals"]))[:12], captures=capture_rows(rid)[:10])
+        try:
+            selected = date.fromisoformat(request.args.get("day", "")) if request.args.get("day") else now()
+        except ValueError:
+            selected = now()
+        return render_template("dashboard.html", r=r, today=now(), selected=selected,
+                               previous=selected - timedelta(days=1), following=selected + timedelta(days=1),
+                               day_data=dashboard_data(rid, selected))
+
+    def dashboard_data(rid, selected):
+        def totals(items, field, eaten=False):
+            values = []
+            for item in items:
+                if item.get(field) is None:
+                    continue
+                value = float(item[field])
+                if eaten:
+                    if item.get("eaten_pct") is None:
+                        continue
+                    value *= float(item["eaten_pct"]) / 100
+                values.append(value)
+            return (round(sum(values)) if field == "kcal" else round(sum(values), 1)) if values else None
+
+        captures = {capture["meal_id"]: capture for capture in capture_rows(rid)}
+
+        def meals_for(start_day, end_day):
+            rows = db().execute(
+                "SELECT * FROM meals WHERE resident_id = ? AND substr(served_at, 1, 10) >= ? "
+                "AND substr(served_at, 1, 10) <= ? ORDER BY served_at DESC, id DESC",
+                (rid, start_day.isoformat(), end_day.isoformat())).fetchall()
+            meals = []
+            for row in rows:
+                meal = dict(row)
+                meal["eaten_pct"] = meal_intake(row["served_g"], row["left_g"]).get("eaten_pct")
+                meal["items"] = [dict(item) for item in db().execute(
+                    "SELECT * FROM meal_items WHERE meal_id = ? ORDER BY id", (row["id"],))]
+                meal["kcal"] = totals(meal["items"], "kcal")
+                meal["protein_g"] = totals(meal["items"], "protein_g")
+                meal["carbs_g"] = totals(meal["items"], "carbs_g")
+                meal["fat_g"] = totals(meal["items"], "fat_g")
+                known_grams = [item["grams"] for item in meal["items"] if item["grams"] is not None]
+                meal["total_grams"] = sum(known_grams) if known_grams else meal["served_g"]
+                meal["capture_thumb"] = captures.get(row["capture_id"], {}).get("served", {}).get("thumb")
+                meals.append(meal)
+            return meals
+
+        day_meals = meals_for(selected, selected)
+        all_items = [item for meal in day_meals for item in meal["items"]]
+        def measured(meal):
+            return (meal["source"] != "camera" or meal["left_g"] > 0
+                    or captures.get(meal["capture_id"], {}).get("cleared"))
+
+        day_measured = [meal for meal in day_meals if measured(meal)]
+        served = sum(meal["served_g"] for meal in day_measured)
+        eaten = sum(meal["served_g"] - meal["left_g"] for meal in day_measured)
+        totals_day = {"entries": len(day_meals), "grams": sum(meal["served_g"] for meal in day_meals),
+                      "kcal": totals(all_items, "kcal", eaten=True),
+                      "protein_g": totals(all_items, "protein_g", eaten=True),
+                      "carbs_g": totals(all_items, "carbs_g", eaten=True),
+                      "fat_g": totals(all_items, "fat_g", eaten=True),
+                      "eaten_pct": 100 * eaten / served if day_measured and served else None}
+        first_day = selected - timedelta(days=6)
+        recent = meals_for(first_day, selected)
+        week = []
+        for offset in range(7):
+            day = first_day + timedelta(days=offset)
+            entries = [meal for meal in recent if meal["served_at"][:10] == day.isoformat()]
+            measured_entries = [meal for meal in entries if measured(meal)]
+            total_served = sum(meal["served_g"] for meal in measured_entries)
+            total_eaten = sum(meal["served_g"] - meal["left_g"] for meal in measured_entries)
+            item_rows = [item for meal in entries for item in meal["items"]]
+            week.append({"day": day.isoformat(), "entries": len(entries),
+                         "kcal": totals(item_rows, "kcal", eaten=True),
+                         "protein_g": totals(item_rows, "protein_g", eaten=True),
+                         "carbs_g": totals(item_rows, "carbs_g", eaten=True),
+                         "fat_g": totals(item_rows, "fat_g", eaten=True),
+                         "eaten_pct": 100 * total_eaten / total_served if measured_entries and total_served else None})
+        contacts = [dict(row) for row in db().execute(
+            "SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,))]
+        alerts = [dict(row) for row in db().execute(
+            "SELECT * FROM alerts WHERE resident_id = ? ORDER BY created DESC, id DESC LIMIT 5", (rid,))]
+        return {"day": selected.isoformat(), "meals": day_meals, "totals": totals_day,
+                "week": week, "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
+
+    @app.get("/r/<int:rid>/data")
+    def dashboard_data_route(rid):
+        try:
+            selected = date.fromisoformat(request.args.get("day", "")) if request.args.get("day") else now()
+        except ValueError:
+            selected = now()
+        return render_template("_dashboard_data.html", day_data=dashboard_data(rid, selected), r=resident(rid))
 
     @app.post("/r/<int:rid>/meals")
     def add_meal(rid):
@@ -218,8 +606,16 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 source = j.get("source", "glasses")
             else:
                 served_g, left_g = float(j["served_g"]), float(j["left_g"])
-            items = [{"name": str(i["name"]).strip(), "protein_g": float(i["protein_g"]),
-                      "eaten_pct": min(max(float(i["eaten_pct"]), 0.0), 100.0)} for i in j.get("items", [])]
+            items = []
+            for i in j.get("items", []):
+                item = {"name": str(i["name"]).strip(), "protein_g": float(i["protein_g"]),
+                        "eaten_pct": min(max(float(i["eaten_pct"]), 0.0), 100.0)}
+                for key in ("grams", "kcal", "carbs_g", "fat_g"):
+                    if i.get(key) is not None:
+                        item[key] = float(i[key])
+                if i.get("quantity"):
+                    item["quantity"] = str(i["quantity"])
+                items.append(item)
         except (KeyError, TypeError, ValueError):
             return jsonify(error="resident_id plus served_g/left_g or served_ml/left_ml are required numbers; "
                                  "items need name, protein_g and eaten_pct"), 400
@@ -292,16 +688,334 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                         continue
         db().commit()
 
+    analysis_locks, analysis_locks_lock = {}, threading.Lock()
+    pending_analyses, pending_analyses_lock = set(), threading.Lock()
+    unavailable_message = "install requirements-food.txt to identify food"
+
+    def analysis_lock(meal_id):
+        with analysis_locks_lock:
+            return analysis_locks.setdefault(meal_id, threading.Lock())
+
+    def analysis_data(meal_id):
+        row = db().execute("SELECT * FROM analyses WHERE meal_id = ?", (meal_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        for key in ("foods", "items"):
+            result[key] = json.loads(result[key]) if result[key] else None
+        return result
+
+    def save_analysis(meal_id, status, foods=None, items=None, method=None, eaten_pct=None, protein_g=None,
+                      error=None, kcal=None, carbs_g=None, fat_g=None, grams=None):
+        db().execute("INSERT INTO analyses (meal_id, updated, status, foods, items, method, eaten_pct, protein_g, "
+                     "error, kcal, carbs_g, fat_g, grams) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(meal_id) DO UPDATE SET "
+                     "updated=excluded.updated, status=excluded.status, foods=excluded.foods, items=excluded.items, "
+                     "method=excluded.method, eaten_pct=excluded.eaten_pct, protein_g=excluded.protein_g, "
+                     "error=excluded.error, kcal=COALESCE(excluded.kcal, analyses.kcal), "
+                     "carbs_g=COALESCE(excluded.carbs_g, analyses.carbs_g), "
+                     "fat_g=COALESCE(excluded.fat_g, analyses.fat_g), grams=COALESCE(excluded.grams, analyses.grams)",
+                     (meal_id, datetime.now().isoformat(timespec="seconds"), status,
+                      json.dumps(foods, ensure_ascii=False) if foods is not None else None,
+                      json.dumps(items, ensure_ascii=False) if items is not None else None,
+                      method, eaten_pct, protein_g, error, kcal, carbs_g, fat_g, grams))
+        db().commit()
+
+    def analysis_tools():
+        try:
+            import cv2
+            import food_id
+            import plate_items
+            if not food_id.available():
+                return None
+            return cv2, food_id, plate_items
+        except Exception:
+            return None
+
+    def centre_frame(cv2, meal_id, phase):
+        folder = capture_folder(meal_id, phase)
+        frames = sorted(name for name in os.listdir(folder) if name.endswith(".jpg"))
+        if not frames:
+            raise ValueError(f"no frames in {phase} burst")
+        image = cv2.imread(os.path.join(folder, frames[len(frames) // 2]))
+        if image is None:
+            raise ValueError(f"could not read centre frame from {phase} burst")
+        return image
+
+    def identify_served(meal_id, cv2, food_id):
+        save_analysis(meal_id, "identifying")
+        image = centre_frame(cv2, meal_id, "served")
+        catalog = load_foods(app.config["FOODS"])
+        names = [food["name"] for food in catalog]
+        if not names:
+            raise ValueError("food list is empty")
+        foods = food_id.identify(image, names)
+        if not foods:
+            raise ValueError("no food identified")
+        save_analysis(meal_id, "identified", foods=foods)
+        return foods
+
+    def item_regions(image, clusters, plate_items):
+        plate_view, _method = plate_items.view(image)
+        n = plate_view.shape[0]
+        regions = []
+        for item in clusters:
+            cx, cy = n / 2 + item["x"] * 1000, n / 2 - item["y"] * 1000
+            x, y = int(round(cx)), int(round(cy))
+            regions.append(plate_view[max(0, y - 40):min(n, y + 40), max(0, x - 40):min(n, x + 40)])
+        return regions
+
+    def nutrition_totals(items):
+        return {"grams": sum(item["grams"] for item in items), "kcal": sum(item["kcal"] for item in items),
+                "protein_g": round(sum(item["protein_g"] for item in items), 1),
+                "carbs_g": round(sum(item["carbs_g"] for item in items), 1),
+                "fat_g": round(sum(item["fat_g"] for item in items), 1)}
+
+    def analyse_served(meal_id, image, foods, food_id, plate_items):
+        catalog = {food["name"].casefold(): food for food in load_foods(app.config["FOODS"])}
+        names = [food["name"] for food in foods]
+        grouped, method = {}, "serving"
+        try:
+            clusters = plate_items.items_on_plate(image, len(names))
+            if clusters:
+                assigned = food_id.classify_regions(item_regions(image, clusters, plate_items), names)
+                for cluster, name in zip(clusters, assigned):
+                    key = name.casefold()
+                    grouped[key] = grouped.get(key, 0.0) + float(cluster["area_cm2"])
+                if grouped:
+                    method = clusters[0]["method"]
+        except ValueError:
+            grouped = {}
+        items = []
+        for name in names:
+            food = catalog[name.casefold()]
+            grams = grouped.get(name.casefold(), 0) * food["g_per_cm2"] if name.casefold() in grouped else food["serving_g"]
+            values = nutrition(food, grams)
+            items.append({"name": name.capitalize(), **values,
+                          "quantity": method if name.casefold() in grouped else "serving", "eaten_pct": 100.0})
+        totals = nutrition_totals(items)
+        save_analysis(meal_id, "done", foods=foods, items=items, method=method, eaten_pct=100.0,
+                      protein_g=totals["protein_g"], kcal=totals["kcal"], carbs_g=totals["carbs_g"],
+                      fat_g=totals["fat_g"], grams=totals["grams"])
+        served = db().execute("SELECT resident_id, label, created FROM captures "
+                              "WHERE meal_id = ? AND phase = 'served'", (meal_id,)).fetchone()
+        if served:
+            rid = served["resident_id"] if served["resident_id"] is not None else profile_id()
+            if served["resident_id"] is None:
+                db().execute("UPDATE captures SET resident_id = ? WHERE meal_id = ?", (rid, meal_id))
+            if db().execute("SELECT 1 FROM meals WHERE capture_id = ? LIMIT 1", (meal_id,)).fetchone() is None:
+                label = served["label"] or ", ".join(name.capitalize() for name in names)
+                try:
+                    record_meal(rid, served["created"][:16], label, totals["grams"], 0, "camera", items,
+                                capture_id=meal_id)
+                except sqlite3.IntegrityError:
+                    db().rollback()
+
+    def analyse_leftovers(meal_id, served_image, cleared_image, food_id, plate_items):
+        meal = db().execute("SELECT * FROM meals WHERE capture_id = ? ORDER BY id LIMIT 1", (meal_id,)).fetchone()
+        if meal is None:
+            return
+        item_rows = db().execute("SELECT * FROM meal_items WHERE meal_id = ? ORDER BY id", (meal["id"],)).fetchall()
+        if not item_rows:
+            return
+        r = resident(meal["resident_id"])
+        resident_meals, resident_rows = meals_of(r["id"])
+        prior_meals = [entry for entry, row in zip(resident_meals, resident_rows) if row["id"] != meal["id"]]
+        low_intake_before = low_intake_alert(prior_meals, r["low_pct"], r["streak"])
+        current = analysis_data(meal_id) or {}
+        names = [food["name"] for food in current.get("foods") or item_rows]
+        save_analysis(meal_id, "analysing", foods=current.get("foods"), items=current.get("items"),
+                      method=current.get("method"), eaten_pct=current.get("eaten_pct"),
+                      protein_g=current.get("protein_g"), kcal=current.get("kcal"),
+                      carbs_g=current.get("carbs_g"), fat_g=current.get("fat_g"), grams=current.get("grams"))
+        try:
+            clusters = plate_items.items_eaten(served_image, cleared_image, len(names))
+            assigned = food_id.classify_regions(item_regions(served_image, clusters, plate_items), names)
+            grouped = {}
+            for cluster, name in zip(clusters, assigned):
+                area = max(0.0, float(cluster["served_cm2"]))
+                if area:
+                    entry = grouped.setdefault(name.casefold(), {"area": 0.0, "eaten": 0.0})
+                    entry["area"] += area
+                    entry["eaten"] += area * min(max(float(cluster["eaten_pct"]), 0.0), 100.0)
+            area = sum(entry["area"] for entry in grouped.values())
+            if not area:
+                raise ValueError("too little food found in the served photo")
+            eaten_pct = sum(entry["eaten"] for entry in grouped.values()) / area
+            eaten_by_name = {name: entry["eaten"] / entry["area"] for name, entry in grouped.items()}
+            method = clusters[0].get("method", "mat")
+        except ValueError:
+            result = plate_items.plate_eaten(served_image, cleared_image)
+            eaten_pct = float(result["eaten_pct"])
+            eaten_by_name = {}
+            method = result["method"]
+        items = []
+        for row in item_rows:
+            item = dict(row)
+            item["eaten_pct"] = round(eaten_by_name.get(row["name"].casefold(), eaten_pct), 1)
+            items.append({key: item[key] for key in
+                          ("name", "grams", "kcal", "protein_g", "carbs_g", "fat_g", "quantity", "eaten_pct")})
+        if all(item["grams"] is not None for item in items):
+            total_grams = sum(float(item["grams"]) for item in items)
+            if total_grams > 0:
+                eaten_pct = sum(float(item["grams"]) * item["eaten_pct"] for item in items) / total_grams
+            left_g = meal["served_g"] * (1 - eaten_pct / 100)
+        else:
+            left_g = meal["served_g"] * (1 - eaten_pct / 100)
+        db().execute("UPDATE meals SET left_g = ? WHERE id = ?",
+                     (left_g, meal["id"]))
+        for item in items:
+            db().execute("UPDATE meal_items SET eaten_pct = ? WHERE meal_id = ? AND lower(name) = lower(?)",
+                         (item["eaten_pct"], meal["id"], item["name"]))
+        save_low_intake_alert(r, low_intake_before, datetime.now().isoformat(timespec="seconds"))
+        current_items = current.get("items") or items
+        updated = {item["name"].casefold(): item for item in items}
+        current_items = [{**item, "eaten_pct": updated.get(item["name"].casefold(), item)["eaten_pct"]}
+                         for item in current_items]
+        save_analysis(meal_id, "done", foods=current.get("foods"), items=current_items,
+                      method=method, eaten_pct=eaten_pct, protein_g=current.get("protein_g"),
+                      kcal=current.get("kcal"), carbs_g=current.get("carbs_g"), fat_g=current.get("fat_g"),
+                      grams=current.get("grams"))
+        return eaten_pct
+
+    def analyse_locked(meal_id, phase, force=False):
+        tools = analysis_tools()
+        if tools is None:
+            previous = analysis_data(meal_id)
+            save_analysis(meal_id, "unavailable", foods=previous.get("foods") if previous else None,
+                          error=unavailable_message)
+            return
+        cv2, food_id, plate_items = tools
+        if phase == "served":
+            current = analysis_data(meal_id)
+            if not force and current and current["status"] == "done":
+                return
+            foods = identify_served(meal_id, cv2, food_id)
+            analyse_served(meal_id, centre_frame(cv2, meal_id, "served"), foods, food_id, plate_items)
+        elif phase == "cleared":
+            if db().execute("SELECT 1 FROM meals WHERE capture_id = ?", (meal_id,)).fetchone() is None:
+                return
+            analyse_leftovers(meal_id, centre_frame(cv2, meal_id, "served"),
+                              centre_frame(cv2, meal_id, "cleared"), food_id, plate_items)
+
+    def save_analysis_error(meal_id, error):
+        previous = analysis_data(meal_id)
+        save_analysis(meal_id, "error", foods=previous.get("foods") if previous else None,
+                      items=previous.get("items") if previous else None,
+                      method=previous.get("method") if previous else None,
+                      eaten_pct=previous.get("eaten_pct") if previous else None,
+                      protein_g=previous.get("protein_g") if previous else None, error=str(error),
+                      kcal=previous.get("kcal") if previous else None,
+                      carbs_g=previous.get("carbs_g") if previous else None,
+                      fat_g=previous.get("fat_g") if previous else None,
+                      grams=previous.get("grams") if previous else None)
+
+    def analyse(meal_id, phase):
+        try:
+            with analysis_lock(meal_id):
+                analyse_locked(meal_id, phase)
+        except Exception as error:
+            app.logger.exception("Food analysis failed for capture %s", meal_id)
+            try:
+                save_analysis_error(meal_id, error)
+            except Exception:
+                app.logger.exception("Could not save food analysis error for capture %s", meal_id)
+
+    def reanalyse(meal_id):
+        try:
+            with analysis_lock(meal_id):
+                tools = analysis_tools()
+                if tools is None:
+                    previous = analysis_data(meal_id)
+                    save_analysis(meal_id, "unavailable", foods=previous.get("foods") if previous else None,
+                                  error=unavailable_message)
+                    return
+                cv2, food_id, plate_items = tools
+                foods = identify_served(meal_id, cv2, food_id)
+                analyse_served(meal_id, centre_frame(cv2, meal_id, "served"), foods, food_id, plate_items)
+                if db().execute("SELECT 1 FROM captures WHERE meal_id = ? AND phase = 'cleared'",
+                                (meal_id,)).fetchone():
+                    analyse_leftovers(meal_id, centre_frame(cv2, meal_id, "served"),
+                                      centre_frame(cv2, meal_id, "cleared"), food_id, plate_items)
+        except Exception as error:
+            app.logger.exception("Food analysis failed for capture %s", meal_id)
+            try:
+                save_analysis_error(meal_id, error)
+            except Exception:
+                app.logger.exception("Could not save food analysis error for capture %s", meal_id)
+
+    def start_analysis_thread(meal_id, target, *args):
+        key = (meal_id, target.__name__, args)
+        with pending_analyses_lock:
+            if key in pending_analyses:
+                return
+            pending_analyses.add(key)
+
+        def run():
+            try:
+                with app.app_context():
+                    target(meal_id, *args)
+            finally:
+                with pending_analyses_lock:
+                    pending_analyses.discard(key)
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as error:
+            with pending_analyses_lock:
+                pending_analyses.discard(key)
+            app.logger.exception("Could not start food analysis for capture %s", meal_id)
+            try:
+                save_analysis_error(meal_id, error)
+            except Exception:
+                app.logger.exception("Could not save food analysis error for capture %s", meal_id)
+
+    def dispatch_analysis(meal_id, phase):
+        mode = app.config.get("ANALYSE", "thread")
+        if mode == "off":
+            return
+        if mode == "sync":
+            analyse(meal_id, phase)
+            return
+        start_analysis_thread(meal_id, analyse, phase)
+
+    def dispatch_reanalysis(meal_id):
+        mode = app.config.get("ANALYSE", "thread")
+        if mode == "off":
+            return
+        if mode == "sync":
+            reanalyse(meal_id)
+            return
+        start_analysis_thread(meal_id, reanalyse)
+
     def capture_rows(rid=None):
         sync_captures()
-        q = ("SELECT c.*, r.name AS resident FROM captures c LEFT JOIN residents r ON r.id = c.resident_id"
+        q = ("SELECT c.*, r.name AS resident, linked.served_g AS recorded_served_g, "
+             "linked.left_g AS recorded_left_g, a.updated AS analysis_updated, a.status AS analysis_status, "
+             "a.foods AS analysis_foods, a.items AS analysis_items, a.method AS analysis_method, "
+             "a.eaten_pct AS analysis_eaten_pct, a.protein_g AS analysis_protein_g, a.kcal AS analysis_kcal, "
+             "a.carbs_g AS analysis_carbs_g, a.fat_g AS analysis_fat_g, a.grams AS analysis_grams, "
+             "a.error AS analysis_error "
+             "FROM captures c LEFT JOIN residents r ON r.id = c.resident_id "
+             "LEFT JOIN meals linked ON linked.capture_id = c.meal_id "
+             "LEFT JOIN analyses a ON a.meal_id = c.meal_id"
              + (" WHERE c.resident_id = ?" if rid else "") + " ORDER BY c.created DESC")
         meals = {}
         for c in db().execute(q, (rid,) if rid else ()):
             m = meals.setdefault(c["meal_id"], {"meal_id": c["meal_id"], "resident": None, "resident_id": None,
-                                                "label": "", "created": c["created"]})
+                                                "label": "", "created": c["created"], "recorded": None,
+                                                "analysis": None})
             urls = frame_urls(c["meal_id"], c["phase"])
             m[c["phase"]] = dict(c, thumb=urls[len(urls) // 2] if urls else None)
+            if c["recorded_served_g"] is not None:
+                m["recorded"] = meal_intake(c["recorded_served_g"], c["recorded_left_g"]).get("eaten_pct")
+            if c["analysis_status"] is not None:
+                m["analysis"] = {"updated": c["analysis_updated"], "status": c["analysis_status"],
+                                 "foods": json.loads(c["analysis_foods"]) if c["analysis_foods"] else [],
+                                 "items": json.loads(c["analysis_items"]) if c["analysis_items"] else [],
+                                 "method": c["analysis_method"], "eaten_pct": c["analysis_eaten_pct"],
+                                 "protein_g": c["analysis_protein_g"], "kcal": c["analysis_kcal"],
+                                 "carbs_g": c["analysis_carbs_g"], "fat_g": c["analysis_fat_g"],
+                                 "grams": c["analysis_grams"], "error": c["analysis_error"]}
             m["resident"] = m["resident"] or c["resident"]
             m["resident_id"] = m["resident_id"] or c["resident_id"]
             m["label"] = m["label"] or c["label"]
@@ -328,14 +1042,111 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         if m is None:
             abort(404)
         frames = {ph: frame_urls(meal_id, ph) for ph in glasses_client.PHASES}
-        return render_template("capture_detail.html", today=now(), m=m, frames=frames)
+        row = db().execute("SELECT m.*, r.name AS resident FROM meals m "
+                           "JOIN residents r ON r.id = m.resident_id WHERE m.capture_id = ? ORDER BY m.id LIMIT 1",
+                           (meal_id,)).fetchone()
+        meal = dict(row, **meal_intake(row["served_g"], row["left_g"])) if row else None
+        if meal:
+            meal["items"] = [dict(item) for item in db().execute(
+                "SELECT * FROM meal_items WHERE meal_id = ? ORDER BY id", (meal["id"],))]
+            for field in ("grams", "kcal", "protein_g", "carbs_g", "fat_g"):
+                values = [item[field] for item in meal["items"] if item[field] is not None]
+                meal[field] = sum(values) if values else None
+            if m["analysis"]:
+                for field in ("grams", "kcal", "protein_g", "carbs_g", "fat_g", "eaten_pct"):
+                    if m["analysis"][field] is None:
+                        m["analysis"][field] = meal[field]
+        residents = db().execute("SELECT id, name FROM residents ORDER BY name").fetchall()
+        return render_template("capture_detail.html", today=now(), m=m, frames=frames, meal=meal, residents=residents)
+
+    @app.post("/capture/m/<meal_id>/record")
+    def capture_record(meal_id):
+        if not MEAL_ID.match(meal_id):
+            abort(404)
+        bursts = {row["phase"]: row for row in db().execute(
+            "SELECT * FROM captures WHERE meal_id = ? AND phase IN ('served', 'cleared')", (meal_id,))}
+        if "served" not in bursts:
+            return "", 409
+        if db().execute("SELECT 1 FROM meals WHERE capture_id = ? LIMIT 1", (meal_id,)).fetchone():
+            return "", 409
+        served = bursts["served"]
+        raw_rid = request.form.get("resident_id", "").strip()
+        try:
+            rid = int(raw_rid) if raw_rid else served["resident_id"] or profile_id()
+        except ValueError:
+            return "", 400
+        if db().execute("SELECT 1 FROM residents WHERE id = ?", (rid,)).fetchone() is None:
+            return "", 400
+        label = request.form.get("label", "").strip() or served["label"] or ""
+        pct_text = request.form.get("eaten_pct", "").strip()
+        served_text, left_text = request.form.get("served_g", "").strip(), request.form.get("left_g", "").strip()
+        items_text = request.form.get("items", "")
+        names = [name.strip() for name in items_text.split(",") if name.strip()]
+        scale = bool(served_text and left_text)
+        if scale:
+            try:
+                served_g, left_g = float(served_text), float(left_text)
+                if served_g <= 0 or left_g < 0 or left_g > served_g:
+                    return "", 400
+            except ValueError:
+                return "", 400
+            source = "scale"
+            pct = meal_intake(served_g, left_g).get("eaten_pct")
+        elif pct_text:
+            try:
+                pct = float(pct_text)
+                if not 0 <= pct <= 100:
+                    return "", 400
+            except ValueError:
+                return "", 400
+        else:
+            pct = 100.0
+        catalog = {food["name"].casefold(): food for food in load_foods(app.config["FOODS"])}
+        item_rows = []
+        for name in names:
+            food = catalog.get(name.casefold())
+            values = nutrition(food, food["serving_g"]) if food else {
+                "grams": 0, "kcal": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0}
+            item_rows.append({"name": name.capitalize(), **values, "eaten_pct": pct, "quantity": "serving"})
+        if not scale:
+            served_g = sum(item["grams"] for item in item_rows) or 100.0
+            left_g = served_g * (1 - pct / 100)
+            source = "photo" if pct_text else "camera"
+        if not label:
+            label = ", ".join(name.capitalize() for name in names)
+        try:
+            record_meal(rid, served["created"][:16], label, served_g, left_g, source, item_rows,
+                        capture_id=meal_id)
+        except sqlite3.IntegrityError:
+            db().rollback()
+            return "", 409
+        return redirect(url_for("capture_detail", meal_id=meal_id))
+
+    @app.post("/capture/m/<meal_id>/analyse")
+    def capture_analyse(meal_id):
+        if not MEAL_ID.match(meal_id) or db().execute("SELECT 1 FROM captures WHERE meal_id = ?", (meal_id,)).fetchone() is None:
+            abort(404)
+        dispatch_reanalysis(meal_id)
+        return redirect(url_for("capture_detail", meal_id=meal_id))
+
+    @app.post("/capture/m/<meal_id>/unrecord")
+    def capture_unrecord(meal_id):
+        db().execute("DELETE FROM meal_items WHERE meal_id IN (SELECT id FROM meals WHERE capture_id = ?)",
+                     (meal_id,))
+        db().execute("DELETE FROM meals WHERE capture_id = ?", (meal_id,))
+        db().commit()
+        return redirect(url_for("capture_detail", meal_id=meal_id))
 
     @app.post("/capture/m/<meal_id>/delete")
     def capture_delete(meal_id):
         if not MEAL_ID.match(meal_id):
             abort(404)
         shutil.rmtree(os.path.join(app.config["MEALS"], meal_id), ignore_errors=True)
+        db().execute("DELETE FROM meal_items WHERE meal_id IN (SELECT id FROM meals WHERE capture_id = ?)",
+                     (meal_id,))
+        db().execute("DELETE FROM meals WHERE capture_id = ?", (meal_id,))
         db().execute("DELETE FROM captures WHERE meal_id = ?", (meal_id,))
+        db().execute("DELETE FROM analyses WHERE meal_id = ?", (meal_id,))
         db().commit()
         return redirect(url_for("capture"))
 
@@ -372,6 +1183,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         except GLASSES_ERRORS as e:
             return jsonify(error=str(e)), 409 if isinstance(e, glasses_client.GlassesError) else 502
         store_capture(meta, rid, label, "glasses")
+        dispatch_analysis(meal_id, phase)
         return jsonify(meta=meta, frames=frame_urls(meal_id, phase), folder=capture_folder(meal_id, phase)), 201
 
     @app.post("/capture/upload")
@@ -390,6 +1202,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         except glasses_client.GlassesError as e:
             return jsonify(error=str(e)), 409
         store_capture(meta, rid, label, "webcam")
+        dispatch_analysis(meal_id, phase)
         return jsonify(meta=meta, frames=frame_urls(meal_id, phase), folder=capture_folder(meal_id, phase)), 201
 
     @app.get("/capture/meals/<meal_id>/<phase>/<name>")
@@ -414,6 +1227,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.template_filter("dlong")
     def dlong(d):
+        if isinstance(d, str):
+            d = date.fromisoformat(d)
         return f"{d:%A}, {d.day} {d:%B %Y}"
 
     app.jinja_env.globals.update(LOW_MEAL_PCT=LOW_MEAL_PCT, LOW_STREAK=LOW_STREAK)
@@ -422,66 +1237,53 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     return app
 
 
-MENU = {8: ["Idli, sambar", "Pongal, chutney", "Upma", "Dosa, chutney", "Ragi porridge"],
-        13: ["Rice, dal, beans poriyal", "Rice, sambar, cabbage", "Curd rice, pickle", "Rice, rasam, keerai", "Chapati, dal"],
-        19: ["Chapati, mixed veg", "Idiyappam, kurma", "Rice, dal", "Dosa, sambar", "Wheat upma"]}
-
-
-# Illustrative protein per served portion (g) for the demo only; a kitchen enters
-# its own values from its recipes or IFCT 2017.
-DEMO_PROTEIN = {"idli": 6, "sambar": 6, "pongal": 8, "chutney": 2, "upma": 5, "dosa": 6, "ragi porridge": 8,
-                "rice": 5, "dal": 9, "beans poriyal": 3, "cabbage": 2, "curd rice": 8, "pickle": 0, "rasam": 2,
-                "keerai": 3, "chapati": 6, "mixed veg": 3, "idiyappam": 3, "kurma": 6, "wheat upma": 5, "milk": 8,
-                "curd": 6}
-PROTEIN_RICH = {"dal", "sambar", "kurma", "milk", "curd", "curd rice", "pongal"}
-
-
 def seed(app: Flask, today: date, days: int = 14):
-    """Fictional demo data: one resident eating well, one whose intake falls over the last week."""
-    rnd = random.Random(3)
+    """Create a fictional resident with varied nutrition-backed meal records."""
+    rnd = random.Random(7)
     with app.app_context():
         d = app.db()
-        d.executescript("DELETE FROM residents; DELETE FROM contacts; DELETE FROM meals; DELETE FROM alerts;")
-        people = [("Lakshmi Narayanan", 78, "Type 2 diabetes. Prefers soft food.", False,
-                   [("Priya (daughter)", "family", "+91 98xxx xxx21"), ("Dr. R. Meenakshi", "doctor", "Geriatric clinic")]),
-                  ("Abdul Kareem", 84, "Recovering from a fall, on new medication since last week.", True,
-                   [("Imran (son)", "family", "+971 5x xxx xx48"), ("Dr. S. Varadharajan", "doctor", "Family physician")])]
         d.execute("DELETE FROM meal_items")
+        d.execute("DELETE FROM meals")
+        d.execute("DELETE FROM alerts")
+        d.execute("DELETE FROM contacts")
+        d.execute("DELETE FROM residents")
         d.execute("UPDATE captures SET resident_id = NULL")
-        for (name, age, notes, declining, contacts), kg in zip(people, (46, 58)):
-            rid = d.execute("INSERT INTO residents (name, age, notes, weight_kg) VALUES (?,?,?,?)",
-                            (name, age, notes, kg)).lastrowid
-            for c in contacts:
-                d.execute("INSERT INTO contacts (resident_id, name, role, reach) VALUES (?,?,?,?)", (rid, *c))
-            d.commit()
-            for k in range(days):
-                day = today - timedelta(days=days - 1 - k)
-                for hour, items in MENU.items():
-                    if day == today and hour > 13:
-                        continue
-                    served = rnd.uniform(230, 420) if hour != 8 else rnd.uniform(180, 300)
-                    eaten = rnd.uniform(0.7, 0.98)
-                    if declining and k >= days - 6:
-                        eaten = max(0.15, 0.72 - 0.09 * (k - (days - 6)) + rnd.uniform(-0.05, 0.05))
-                    when = f"{day.isoformat()}T{hour:02d}:{rnd.randint(0, 40):02d}"
-                    label = rnd.choice(items) + {8: ", milk", 13: ", curd", 19: ", milk"}[hour]
-                    parts = []
-                    for n in label.split(", "):
-                        e = eaten * (0.45 if declining and k >= days - 6 and n in PROTEIN_RICH else 1.0)
-                        e = min(1.0, max(0.0, e + rnd.uniform(-0.08, 0.08)))
-                        parts.append({"name": n.capitalize(), "protein_g": DEMO_PROTEIN.get(n, 3),
-                                      "eaten_pct": round(100 * e)})
-                    app.record_meal(rid, when, label, round(served),
-                                    round(served * (1 - eaten)), "glasses" if rnd.random() < 0.8 else "manual", parts)
+        resident_id = d.execute(
+            "INSERT INTO residents (name, age, notes, weight_kg) VALUES (?,?,?,?)",
+            ("Lakshmi Narayanan", 78, "Type 2 diabetes. Prefers soft food.", 46)).lastrowid
+        contacts = [("Priya (daughter)", "family", "+91 98xxx xxx21"),
+                    ("Dr. R. Meenakshi", "doctor", "Geriatric clinic")]
+        for contact in contacts:
+            d.execute("INSERT INTO contacts (resident_id, name, role, reach) VALUES (?,?,?,?)",
+                      (resident_id, *contact))
+        d.commit()
+        foods = load_foods(app.config["FOODS"])
+        for offset in range(days):
+            day = today - timedelta(days=days - 1 - offset)
+            times = sorted(rnd.sample(range(7 * 60, 21 * 60 + 31), rnd.randint(1, 6)))
+            for minute in times:
+                selected = rnd.sample(foods, rnd.randint(1, min(4, len(foods))))
+                items = []
+                for food in selected:
+                    item = nutrition(food, food["serving_g"] * rnd.uniform(0.7, 1.3))
+                    item.update(name=food["name"].capitalize(), eaten_pct=round(rnd.uniform(40, 100), 1),
+                                quantity="serving")
+                    items.append(item)
+                served_g = sum(item["grams"] for item in items)
+                left_g = sum(item["grams"] * (1 - item["eaten_pct"] / 100) for item in items)
+                when = f"{day.isoformat()}T{minute // 60:02d}:{minute % 60:02d}"
+                label = ", ".join(item["name"] for item in items)
+                app.record_meal(resident_id, when, label, served_g, left_g, "camera", items)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", action="store_true")
     ap.add_argument("--port", type=int, default=5000)
+    ap.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to allow other devices on the network (no login)")
     ap.add_argument("--glasses", help="camera glasses IP/hostname (default: assistvision-glasses.local)")
     a = ap.parse_args()
     application = create_app(glasses=a.glasses)
     if a.seed:
         seed(application, date.today())
-    application.run(host="0.0.0.0", port=a.port)
+    application.run(host=a.host, port=a.port)

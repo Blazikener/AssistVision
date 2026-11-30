@@ -42,6 +42,48 @@ def top_down(img: np.ndarray) -> np.ndarray:
     return cv2.warpPerspective(img, H, (n, n))
 
 
+def plate_view(img: np.ndarray) -> np.ndarray:
+    """Warp the largest plate ellipse to a 300 px circular top-down view."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 50, 150)
+    edges = cv2.dilate(edges, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    h, w = img.shape[:2]
+    candidates = []
+    for contour in contours:
+        if len(contour) < 5:
+            continue
+        (cx, cy), (axis_w, axis_h), angle = cv2.fitEllipse(contour)
+        major, minor = max(axis_w, axis_h), min(axis_w, axis_h)
+        area = np.pi * axis_w * axis_h / 4
+        theta = np.deg2rad(angle)
+        rx, ry = axis_w / 2, axis_h / 2
+        extent_x = np.sqrt((rx * np.cos(theta)) ** 2 + (ry * np.sin(theta)) ** 2)
+        extent_y = np.sqrt((rx * np.sin(theta)) ** 2 + (ry * np.cos(theta)) ** 2)
+        if (area < 0.08 * w * h or minor / major < 0.35 or
+                cx - extent_x < 0 or cy - extent_y < 0 or cx + extent_x >= w or cy + extent_y >= h):
+            continue
+        candidates.append((area, (cx, cy, axis_w, axis_h, angle)))
+    if not candidates:
+        raise ValueError("no plate found")
+    _, (cx, cy, axis_w, axis_h, angle) = max(candidates, key=lambda x: x[0])
+    theta = np.deg2rad(angle)
+    cos_a, sin_a = np.cos(theta), np.sin(theta)
+    sx, sy = 125 / (axis_w / 2), 125 / (axis_h / 2)
+    transform = np.array([
+        [sx * cos_a, sx * sin_a, 150 - sx * (cos_a * cx + sin_a * cy)],
+        [-sy * sin_a, sy * cos_a, 150 + sy * (sin_a * cx - cos_a * cy)],
+    ], dtype=np.float32)
+    return cv2.warpAffine(img, transform, (300, 300))
+
+
+def view(img: np.ndarray) -> tuple[np.ndarray, str]:
+    try:
+        return top_down(img), "mat"
+    except ValueError:
+        return plate_view(img), "plate"
+
+
 def _radius(n: int) -> np.ndarray:
     yy, xx = np.mgrid[:n, :n]
     return np.hypot(xx - n / 2, yy - n / 2) / PX_PER_M
@@ -75,10 +117,41 @@ def _vote(labels: np.ndarray, m: np.ndarray, k: int) -> np.ndarray:
     return np.where(labels < 0, -1, out)
 
 
+def items_on_plate(img: np.ndarray, k: int) -> list[dict]:
+    """Cluster served food pixels and return their centres and areas."""
+    plate_view, method = view(img)
+    mask, lab = food_mask(plate_view)
+    features, points = _features(lab, mask)
+    if len(features) < 50 * k:
+        raise ValueError("too little food found")
+    if k == 1:
+        labels = np.zeros(len(features), np.int32)
+    else:
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 0.5)
+        cv2.setRNGSeed(0)
+        _, labels, _ = cv2.kmeans(features, k, None, criteria, 5, cv2.KMEANS_PP_CENTERS)
+        labels = labels.ravel()
+    labels = _vote(labels, mask, k)
+    n = mask.shape[0]
+    out = []
+    for i in range(k):
+        cluster = points[labels == i]
+        if not len(cluster):
+            continue
+        cx, cy = cluster.mean(0)
+        out.append({"x": (cx - n / 2) / PX_PER_M, "y": (n / 2 - cy) / PX_PER_M,
+                    "area_cm2": len(cluster) / 100.0, "method": method})
+    return out
+
+
 def items_eaten(served: np.ndarray, cleared: np.ndarray, k: int) -> list[dict]:
     """Per-item eaten share from a served and a cleared photo (BGR) of the same plate."""
-    ms, labs = food_mask(top_down(served))
-    mc, labc = food_mask(top_down(cleared))
+    served_view, served_method = view(served)
+    cleared_view, cleared_method = view(cleared)
+    if served_method != cleared_method:
+        raise ValueError("served and cleared photos need the same view method")
+    ms, labs = food_mask(served_view)
+    mc, labc = food_mask(cleared_view)
     fs, ps = _features(labs, ms)
     if len(fs) < 50 * k:
         raise ValueError("too little food found in the served photo")
@@ -102,5 +175,21 @@ def items_eaten(served: np.ndarray, cleared: np.ndarray, k: int) -> list[dict]:
                     "lab": [float(v) for v in centres[i][:3]],
                     "served_cm2": a_s / 100.0, "left_cm2": a_c / 100.0,
                     "eaten_area_pct": 100.0 * (1 - frac),
-                    "eaten_pct": 100.0 * (1 - frac ** SHRINK_EXP)})
+                    "eaten_pct": 100.0 * (1 - frac ** SHRINK_EXP), "method": served_method})
     return out
+
+
+def plate_eaten(served: np.ndarray, cleared: np.ndarray) -> dict:
+    """Whole-plate eaten share from a mat-warped or ellipse-fitted view."""
+    served_view, served_method = view(served)
+    cleared_view, cleared_method = view(cleared)
+    if served_method != cleared_method:
+        raise ValueError("served and cleared photos need the same view method")
+    served_mask, _ = food_mask(served_view)
+    cleared_mask, _ = food_mask(cleared_view)
+    a_s, a_c = int(served_mask.sum()), int(cleared_mask.sum())
+    if a_s < 500:
+        raise ValueError("too little food found in the served photo")
+    frac = min(a_c / a_s, 1.0)
+    return {"method": served_method, "served_cm2": a_s / 100.0, "left_cm2": a_c / 100.0,
+            "eaten_area_pct": 100.0 * (1 - frac), "eaten_pct": 100.0 * (1 - frac ** SHRINK_EXP)}

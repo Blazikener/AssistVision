@@ -7,6 +7,13 @@ multi-view reconstruction and validated against gravimetric ground truth.
 > measurements pending. Target: arXiv preprint and a workshop submission.
 > Paper: `paper/main.pdf` (built from `paper/main.tex`).
 
+## Quick start (app)
+
+Run `run_app.bat` on Windows or `./run_app.sh` on macOS/Linux. On first start,
+the dashboard creates a default profile if one does not exist. Pass `--seed`
+to create one fictional demo resident with 14 days of sample meals. App data
+lives in `app/care.db` and `data/meals/`; open the Records page at `/records`.
+
 **Results so far (no physical-rig numbers yet).** Synthetic = Blender scenes with exact
 mesh volume; Nutrition5k = volume relative to RealSense sensor depth (not true food volume).
 
@@ -85,26 +92,36 @@ python src/calibrate.py solve --images captures/laptop --squares 25.0 --preview
 
 ## Meal-intake monitoring for older adults
 
-The rig weighs and scans the plate when a meal is served and again when it is cleared;
-eaten = served - left (`src/intake.py`). The companion app (`app/`) shows family members
-and the doctor a meal log, a two-week trend, a low-intake alert (k low meals in a row,
-threshold set per person) and a printable weekly report.
+The companion app (`app/`) records a meal with one **Capture & analyse** press:
+it identifies the food, estimates grams and nutrition, then adds a detailed entry
+to the dashboard. A leftovers photo is optional and updates that same entry.
+Quantity is measured with the printed marker mat when available, estimated from
+the outline of an assumed 25 cm plate otherwise, or set to a typical serving if
+neither measurement works. Nutrition is calculated from the editable,
+approximate per-100-g values in `data/foods.csv`. The dashboard also shows a meal
+log, daily nutrition totals, low-intake alerts and a printable weekly report.
 
-    python app/app.py --seed      # fictional demo residents on http://localhost:5000
+    python app/app.py --seed      # one fictional demo resident on http://localhost:5000
     python app/app.py --seed --glasses 192.168.1.42   # glasses IP from the serial monitor
-    python src/rig_client.py meal --phase served  --id lunch_01
-    python src/rig_client.py meal --phase cleared --id lunch_01 --app http://localhost:5000
 
 **Live camera feed:** open http://localhost:5000/capture (the "Capture" link at the top).
 It shows the camera glasses' live view (pulled from the glasses' `/capture` endpoint
-through the app) or, on the second tab, this computer's webcam, and saves each
-13-frame served/cleared burst to `data/meals/<meal id>/<phase>/`. Each burst also gets a
-row in the `captures` table of the app's SQLite database (`app/care.db`: meal id, phase,
-resident, what was served, time, frame count, source, folder); the "Saved captures" table
-on the same page lists them, and each meal has a page with all its frames. Bursts saved
-with `src/glasses_client.py` are picked up automatically. The webcam only works
+through the app) or, on the second tab, this computer's webcam. Press **Capture & analyse**
+once when the meal is served; the 13-frame burst is saved to
+`data/meals/<meal id>/served/`, analysed, and recorded automatically. The meal id uses
+local time, so multiple entries can be captured in one day. Use **Add leftovers photo
+(optional)** after the meal to update intake on the same entry. The "Saved captures" table
+lists each burst; each entry has a page with its photos and nutrition. The webcam only works
 when the page is opened as `http://localhost:5000` (or over HTTPS); browsers block
 cameras on plain-HTTP LAN addresses. The glasses address can also be changed on the page.
+
+**Automatic food identification:** the cached SigLIP model downloads about 800 MB
+on first use and runs offline afterwards. Quantity is measured with the printed marker
+mat when present; otherwise it is estimated from the plate outline assuming a 25 cm plate;
+if neither method works, a typical serving size is used. Nutrition is estimated from
+per-100 g values in the editable, approximate `data/foods.csv` catalog. In a test of 32
+single-dish photos, 31 were correct top-1; thali and other multi-item photos are less
+reliable, and a carer can correct the result with **Undo record**.
 
 Prototype only: alerts are recorded, not sent; no clinical or user study has been run.
 E5 (`experiments/synth/run_suite.py --exp meal`, `analyze_meal.py`) measures eaten volume
@@ -115,22 +132,19 @@ on 12 synthetic partly eaten plates.
 A Seeed XIAO ESP32S3 Sense (built-in OV2640, or OV3660 on newer stock; the firmware handles both) and a single-cell LiPo in two clip-on
 printed pods on an ordinary spectacle frame (`hardware/glasses/`: CAD, STL/STEP,
 renders, build guide PDF; firmware in `hardware/firmware/assistvision_glasses/`).
-The carer presses the button at serving and at clearing; each press stores a
-13-frame burst while the head turns across the plate. The host downloads both
-bursts (`src/glasses_client.py`, `python src/test_glasses_client.py`), reconstructs
-both volumes and reports the share eaten, `1 - V_left / V_served`
-(`src/intake.py: photo_intake`). No scale, so no grams: `/api/meals` accepts
-`served_ml`/`left_ml` and stores the share. E6 (`run_suite.py --exp glasses`,
-`analyze_glasses.py`) tests this on simulated head-sweep views.
+The carer presses once at serving while turning across the plate for a 13-frame burst.
+An optional second burst after the meal captures leftovers and updates the existing
+entry. The host stores each phase with the same meal id (`src/glasses_client.py`,
+`python src/test_glasses_client.py`); quantity and nutrition are estimated by the app.
 
 ### Which dish was left, and the protein gap
 
-The same two photos also give a share per dish (`src/plate_items.py`): the
-centre frame of each burst is warped to a top view with the mat markers, food
-pixels are split into the menu's K dishes by colour and position, and each
-dish's eaten share is `1 - (A_left / A_served)^1.5`. `/api/meals` takes an
-optional `items` list (`name`, `protein_g` per portion from the kitchen,
-`eaten_pct`). The app adds up protein per day and, after 3 days under
+The optional leftovers photo also estimates how much of each identified food remains
+(`src/plate_items.py`): food pixels are split by colour and position and each dish's
+eaten share is `1 - (A_left / A_served)^1.5`. The app updates the same meal's eaten
+percentages, remaining grams and nutrition totals. `/api/meals` also accepts an optional
+`items` list (`name`, `protein_g` per portion, `eaten_pct`). The app adds up protein per
+day and, after 3 days under
 1.0 g/kg body weight (PROT-AGE), alerts family and doctor with the dish most
 often left, or says the menu itself is short when nearly everything was eaten.
 E7 (`python experiments/synth/analyze_items.py`, `python src/test_plate_items.py`)
@@ -180,4 +194,3 @@ of 200 dishes.
 Public benchmark evaluation uses [Nutrition5k](https://github.com/google-research-datasets/Nutrition5k)
 (CC-BY-4.0). Captured data in this repository contains food on tables only — no
 human subjects and no identifiable bystanders.
-

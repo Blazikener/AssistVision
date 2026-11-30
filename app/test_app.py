@@ -1,41 +1,68 @@
 """Tests for the companion app.  python app/test_app.py"""
 import os
+import re
 import sys
 import tempfile
+import csv
+import sqlite3
+import threading
+from io import BytesIO, StringIO
 from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from app import create_app, seed
+import app as app_module
+from app import create_app, load_foods, nutrition, seed
 from test_glasses_client import JPEG, Fake, serve
 
 TODAY = date(2026, 10, 14)
 
 
-def make(glasses=None):
+def make(glasses=None, seeded=True, analyse="off"):
     d = tempfile.mkdtemp()
     app = create_app(os.path.join(d, "t.db"), today=TODAY, meals_root=os.path.join(d, "meals"), glasses=glasses)
-    seed(app, TODAY)
+    app.config["ANALYSE"] = analyse
+    if seeded:
+        seed(app, TODAY)
     return app, app.test_client()
+
+
+def test_food_catalog_nutrition():
+    foods = load_foods(os.path.join(os.path.dirname(__file__), "..", "data", "foods.csv"))
+    idli = next(food for food in foods if food["name"] == "idli")
+    assert set(idli) == {"name", "serving_g", "g_per_cm2", "kcal_100g", "protein_100g",
+                         "carbs_100g", "fat_100g"}
+    assert nutrition(idli, 82) == {
+        "grams": 80, "kcal": 116, "protein_g": 3.6, "carbs_g": 24.0, "fat_g": 0.4}
+    assert nutrition(idli, 1)["grams"] == 5
 
 
 def test_pages_render():
     _app, c = make()
-    for url in ["/", "/r/1", "/r/2", "/r/1/report", "/api/residents/1/summary"]:
+    assert c.get("/").status_code == 302 and c.get("/").headers["Location"].endswith("/r/1")
+    for url in ["/r/1", "/r/1/report", "/api/residents/1/summary"]:
         assert c.get(url).status_code == 200, url
-    assert c.get("/r/99").status_code == 404
+    assert c.get("/r/2").status_code == 404 and c.get("/r/99").status_code == 404
 
 
-def test_seed_alerts_only_declining_resident():
-    _app, c = make()
-    by_name = {s["resident"]["name"]: s for s in (c.get(f"/api/residents/{i}/summary").get_json() for i in (1, 2))}
-    assert by_name["Abdul Kareem"]["alert"] is not None
-    assert by_name["Lakshmi Narayanan"]["alert"] is None
+def test_demo_has_one_resident_and_variable_daily_entries():
+    app, _client = make()
+    with app.app_context():
+        d = app.db()
+        people = d.execute("SELECT name, age, weight_kg FROM residents").fetchall()
+        assert len(people) == 1 and tuple(people[0]) == ("Lakshmi Narayanan", 78, 46.0)
+        counts = [row[0] for row in d.execute(
+            "SELECT COUNT(*) FROM meals GROUP BY substr(served_at, 1, 10) ORDER BY substr(served_at, 1, 10)")]
+        assert len(counts) == 14 and all(1 <= count <= 6 for count in counts)
+        assert any(count != 3 for count in counts)
+        assert d.execute("SELECT COUNT(*) FROM meal_items WHERE kcal IS NOT NULL AND grams IS NOT NULL").fetchone()[0] > 0
 
 
 def test_api_posts_and_alerts_once():
     app, c = make()
-    rid = next(i for i in (1, 2) if c.get(f"/api/residents/{i}/summary").get_json()["alert"] is None)
+    with app.app_context():
+        rid = app.db().execute("INSERT INTO residents (name) VALUES ('Alert test')").lastrowid
+        app.db().commit()
     for k in range(3):
         r = c.post("/api/meals", json={"resident_id": rid, "when": f"2026-10-14T2{k}:00", "served_g": 300, "left_g": 240})
         assert r.status_code == 201
@@ -92,12 +119,12 @@ def test_capture_page_and_glasses_proxy():
     assert c.get(r.get_json()["frames"][0]).data == JPEG
     assert c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "served"}).status_code == 409
     assert c.post("/capture/glasses/burst", json={"meal_id": "2026-10-14-lunch", "phase": "cleared",
-                                                  "resident_id": 2}).status_code == 201
+                                                  "resident_id": 1}).status_code == 201
     [m] = c.get("/api/captures").get_json()
     assert m["resident_id"] == 1 and m["cleared"]["resident_id"] == 1 and m["label"] == "Rice, dal"
     assert m["served"]["frames"] == 13 and m["cleared"]["source"] == "glasses"
     assert b"2026-10-14-lunch" in c.get("/capture").data and b"2026-10-14-lunch" in c.get("/capture/table").data
-    assert b"2026-10-14-lunch" in c.get("/r/1").data
+    assert c.get("/r/1").status_code == 200
     page = c.get("/capture/m/2026-10-14-lunch")
     assert page.status_code == 200 and page.data.count(b"/capture/meals/2026-10-14-lunch/") >= 26
     srv.shutdown()
@@ -146,6 +173,730 @@ def test_capture_index_picks_up_cli_bursts():
     assert m["meal_id"] == "cli-meal" and m["served"]["frames"] == 2 and m["served"]["source"] == "glasses"
     shutil.rmtree(os.path.join(app.config["MEALS"], "cli-meal"))
     assert c.get("/api/captures").get_json() == []
+
+
+def test_records_api_and_csv_exports():
+    app, c = make()
+    records = c.get("/api/records").get_json()
+    total = records["total"]
+    assert records["tiles"]["meals_total"] == total and 14 <= total <= 84
+    assert records["filters"]["page"] == 1 and records["per_page"] == 50
+    assert c.get("/api/records?resident=1").get_json()["total"] == total
+    q = c.get("/api/records", query_string={"q": records["meals"][0]["label"]}).get_json()
+    assert q["total"] >= 1
+    assert len(c.get("/api/records?page=2").get_json()["meals"]) == max(0, total - 50)
+    assert len(c.get("/api/records?page=0").get_json()["meals"]) == min(total, 50)
+
+    meals_csv = c.get("/records/meals.csv")
+    rows = list(csv.reader(StringIO(meals_csv.get_data(as_text=True))))
+    assert meals_csv.mimetype == "text/csv" and len(rows) == total + 1
+    assert rows[0] == ["id", "served_at", "resident", "label", "served_g", "left_g", "eaten_pct",
+                       "kcal", "protein_g", "carbs_g", "fat_g", "source", "capture_id", "items"]
+    unsafe_meal = c.post("/api/meals", json={"resident_id": 1, "when": "2026-10-14T23:59",
+                                             "served_g": 200, "left_g": 100,
+                                             "label": "=HYPERLINK(1)"})
+    assert unsafe_meal.status_code == 201
+    unsafe_rows = list(csv.reader(StringIO(c.get("/records/meals.csv").get_data(as_text=True))))
+    assert unsafe_rows[1][3] == "'=HYPERLINK(1)"
+    cap = c.post("/capture/upload", content_type="multipart/form-data", data={
+        "meal_id": "csv-cap", "phase": "served", "resident_id": "1", "label": "=HYPERLINK(1)",
+        "frames": [(BytesIO(JPEG), "f.jpg")]})
+    assert cap.status_code == 201
+    captures_csv = c.get("/records/captures.csv")
+    cap_rows = list(csv.reader(StringIO(captures_csv.get_data(as_text=True))))
+    assert captures_csv.mimetype == "text/csv" and len(cap_rows) == 2
+    assert cap_rows[0] == ["meal_id", "phase", "resident", "label", "created", "frames", "source", "framesize",
+                           "sensor", "folder"]
+    assert cap_rows[1][3] == "'=HYPERLINK(1)"
+
+
+def test_empty_app_demo_and_resident_management():
+    app, c = make(seeded=False)
+    home = c.get("/")
+    assert home.status_code == 302 and home.headers["Location"].endswith("/r/1")
+    with app.app_context():
+        assert tuple(app.db().execute("SELECT name, low_pct, streak FROM residents").fetchone()) == ("Me", 50, 3)
+    assert c.post("/demo").status_code == 302
+    residents = c.get("/api/records").get_json()["residents"]
+    assert len(residents) == 1 and residents[0]["name"] == "Lakshmi Narayanan"
+    assert c.post("/demo").status_code == 409
+
+    app, c = make(seeded=False)
+    assert c.get("/residents/new").status_code == 200
+    assert c.post("/residents", data={"name": "  "}).status_code == 400
+    created = c.post("/residents", data={"name": "Test Person", "age": "70", "weight_kg": "62.5",
+                                         "notes": "Care notes", "low_pct": "150", "streak": "0"})
+    assert created.status_code == 302 and created.headers["Location"].endswith("/r/1")
+    with app.app_context():
+        person = app.db().execute("SELECT * FROM residents WHERE id = 1").fetchone()
+        assert person["low_pct"] == 100 and person["streak"] == 1
+    assert c.post("/r/1/edit", data={"name": "Edited", "age": "71", "low_pct": "25", "streak": "11"}).status_code == 302
+    assert c.post("/r/1/contacts", data={"name": "Carer", "role": "family", "reach": "555"}).status_code == 302
+    assert c.post("/r/1/contacts", data={"name": "Bad", "role": "other"}).status_code == 400
+    with app.app_context():
+        contact = app.db().execute("SELECT id FROM contacts WHERE resident_id = 1").fetchone()[0]
+    assert c.post(f"/r/1/contacts/{contact}/delete").status_code == 302
+
+    assert c.post("/api/meals", json={"resident_id": 1, "served_g": 200, "left_g": 50, "label": "Soup",
+                                      "items": [{"name": "Soup", "protein_g": 0, "eaten_pct": 75}]}).status_code == 201
+    cap = c.post("/capture/upload", content_type="multipart/form-data", data={
+        "meal_id": "resident-cap", "phase": "served", "resident_id": "1",
+        "frames": [(BytesIO(JPEG), "f.jpg")]})
+    assert cap.status_code == 201
+    with app.app_context():
+        app.db().execute("INSERT INTO alerts (resident_id, created, message, notified) VALUES (1,?,?,?)",
+                         ("2026-10-14T12:00", "Test alert", ""))
+        app.db().commit()
+    assert c.post("/r/1/delete").status_code == 302
+    with app.app_context():
+        d = app.db()
+        assert d.execute("SELECT COUNT(*) FROM residents").fetchone()[0] == 0
+        assert d.execute("SELECT COUNT(*) FROM meals").fetchone()[0] == 0
+        assert d.execute("SELECT COUNT(*) FROM meal_items").fetchone()[0] == 0
+        assert d.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 0
+        assert d.execute("SELECT resident_id FROM captures WHERE meal_id = 'resident-cap'").fetchone()[0] is None
+
+
+def test_resident_delete_confirmation_escapes_name():
+    _app, c = make(seeded=False)
+    assert c.post("/residents", data={"name": "');alert(1);//"}).status_code == 302
+    page = c.get("/r/1/edit").data
+    assert b"');alert(1)" not in page
+    assert b"\\u0027);alert(1);//" in page
+
+
+def test_capture_to_meal_recording():
+    srv, base = serve(Fake(frames=13))
+    app, c = make(glasses=base)
+
+    def burst(meal_id, phase, resident_id=None):
+        return c.post("/capture/glasses/burst", json={"meal_id": meal_id, "phase": phase,
+                                                       "resident_id": resident_id, "label": "Rice, dal"})
+
+    assert burst("record-flow", "served", 1).status_code == 201
+    assert b"Record manually" in c.get("/capture/m/record-flow").data
+    recorded = c.post("/capture/m/record-flow/record", data={
+        "eaten_pct": "60", "items": "rIcE, Dal, Unknown"})
+    assert recorded.status_code == 302
+    with app.app_context():
+        meal = app.db().execute("SELECT * FROM meals WHERE capture_id = 'record-flow'").fetchone()
+        assert meal and meal["source"] == "photo" and meal["served_g"] == 300 and meal["left_g"] == 120
+        items = app.db().execute("SELECT name, grams, kcal, protein_g, carbs_g, fat_g, quantity, eaten_pct "
+                                 "FROM meal_items WHERE meal_id = ? ORDER BY id",
+                                 (meal["id"],)).fetchall()
+        actual_items = [(i["name"], i["grams"], i["kcal"], i["protein_g"], i["quantity"], i["eaten_pct"])
+                        for i in items]
+        assert actual_items == [
+            ("Rice", 150, 195, 4.1, "serving", 60),
+            ("Dal", 150, 174, 10.5, "serving", 60),
+            ("Unknown", 0, 0, 0, "serving", 60)], actual_items
+        try:
+            app.db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source, capture_id) "
+                             "VALUES (1, '2026-10-14T12:00', 'duplicate', 100, 50, 'camera', 'record-flow')")
+        except sqlite3.IntegrityError:
+            app.db().rollback()
+        else:
+            raise AssertionError("duplicate capture_id insert was accepted")
+    [capture] = c.get("/api/captures").get_json()
+    assert capture["recorded"] == 60
+    assert c.post("/capture/m/record-flow/record", data={"eaten_pct": "60"}).status_code == 409
+    assert b"60% eaten" in c.get("/capture/m/record-flow").data
+
+    assert burst("scale-precedence", "served", 1).status_code == 201
+    assert c.post("/capture/m/scale-precedence/record", data={
+        "served_g": "250", "left_g": "50", "eaten_pct": "20"}).status_code == 302
+    with app.app_context():
+        meal = app.db().execute("SELECT served_g, left_g, source FROM meals "
+                                "WHERE capture_id = 'scale-precedence'").fetchone()
+        assert tuple(meal) == (250, 50, "scale")
+
+    assert burst("record-no-resident", "served").status_code == 201
+    assert c.post("/capture/m/record-no-resident/record", data={"eaten_pct": "50"}).status_code == 302
+    with app.app_context():
+        assert app.db().execute("SELECT resident_id FROM meals WHERE capture_id = 'record-no-resident'").fetchone()[0] == 1
+    assert burst("record-no-clear", "served", 1).status_code == 201
+    assert c.post("/capture/m/record-no-clear/record", data={"eaten_pct": "50"}).status_code == 302
+    with app.app_context():
+        app.db().execute(
+            "CREATE TRIGGER reject_manual_capture BEFORE INSERT ON meals WHEN NEW.capture_id = 'record-race' "
+            "BEGIN SELECT RAISE(ABORT, 'duplicate capture id'); END")
+        app.db().commit()
+    assert burst("record-race", "served", 1).status_code == 201
+    assert c.post("/capture/m/record-race/record", data={"eaten_pct": "50"}).status_code == 409
+    srv.shutdown()
+
+
+def test_explicit_pct_capture_is_a_measured_photo_meal():
+    app, c = make(seeded=False)
+    with app.app_context():
+        rid = app.db().execute("INSERT INTO residents (name) VALUES ('Photo record')").lastrowid
+        app.db().commit()
+    response = c.post("/capture/upload", content_type="multipart/form-data", data={
+        "meal_id": "photo-measured", "phase": "served", "resident_id": str(rid),
+        "frames": [(BytesIO(JPEG), f"frame-{index}.jpg") for index in range(3)]})
+    assert response.status_code == 201
+    assert c.post("/capture/m/photo-measured/record",
+                  data={"eaten_pct": "100", "items": "rice"}).status_code == 302
+
+    with app.app_context():
+        meal = app.db().execute(
+            "SELECT source, left_g, served_at FROM meals WHERE capture_id = 'photo-measured'").fetchone()
+        assert meal and meal["source"] == "photo" and meal["left_g"] == 0
+        day = meal["served_at"][:10]
+    assert len(c.get("/api/records?source=photo").get_json()["meals"]) == 1
+    fragment = c.get(f"/r/{rid}/data?day={day}").data
+    assert b'<div class="big">100%</div><div class="muted">eaten</div>' in fragment
+
+
+def test_capture_analysis_auto_records_and_unrecords():
+    import cv2
+    import json
+    import numpy as np
+    import food_id
+    import plate_items
+
+    originals = (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_on_plate,
+                 plate_items.items_eaten, plate_items.plate_eaten, plate_items.view)
+    food_id.available = lambda: True
+    identify_calls = []
+
+    def identify(_image, _names):
+        identify_calls.append(1)
+        return [{"name": "rice", "score": 0.9}, {"name": "dal", "score": 0.88}, {"name": "curd", "score": 0.86}]
+
+    food_id.identify = identify
+    food_id.classify_regions = lambda _regions, _names: ["rice", "rice"]
+    plate_items.items_on_plate = lambda _image, _k: [
+        {"x": -0.02, "y": 0.0, "area_cm2": 10, "method": "mat"},
+        {"x": 0.02, "y": 0.0, "area_cm2": 5, "method": "mat"}]
+    plate_items.items_eaten = lambda _served, _cleared, _k: [
+        {"x": -0.02, "y": 0.0, "served_cm2": 10, "eaten_pct": 80, "method": "mat"},
+        {"x": 0.02, "y": 0.0, "served_cm2": 5, "eaten_pct": 40, "method": "mat"}]
+    plate_items.plate_eaten = lambda _served, _cleared: {
+        "method": "mat", "eaten_pct": 50, "served_cm2": 10, "left_cm2": 5, "eaten_area_pct": 50}
+    plate_items.view = lambda _image: (np.full((300, 300, 3), 100, np.uint8), "plate")
+    app, c = make(analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+
+    def burst(mid, phase, resident_id="1", label=""):
+        return c.post("/capture/upload", content_type="multipart/form-data", data={
+            "meal_id": mid, "phase": phase, "resident_id": resident_id, "label": label,
+            "frames": [(BytesIO(jpeg), f"f{i}.jpg") for i in range(3)]})
+
+    try:
+        assert burst("analysis-ok", "served").status_code == 201
+        with app.app_context():
+            a = app.db().execute("SELECT * FROM analyses WHERE meal_id = 'analysis-ok'").fetchone()
+            meal = app.db().execute("SELECT * FROM meals WHERE capture_id = 'analysis-ok'").fetchone()
+            recorded_id = meal["id"]
+            assert a["status"] == "done" and a["method"] == "mat" and a["eaten_pct"] == 100
+            assert a["grams"] == 270 and a["kcal"] == 260 and a["carbs_g"] == 35.6
+            assert len(json.loads(a["foods"])) == 3
+            assert meal and meal["source"] == "camera" and meal["label"] == "Rice, Dal, Curd"
+            assert meal["served_g"] == 270 and meal["left_g"] == 0
+            items = app.db().execute("SELECT name, grams, kcal, protein_g, carbs_g, fat_g, quantity, eaten_pct "
+                                     "FROM meal_items "
+                                     "WHERE meal_id = ? ORDER BY id", (meal["id"],)).fetchall()
+            assert [(i["name"], i["grams"], i["kcal"], i["protein_g"], i["quantity"], i["eaten_pct"])
+                    for i in items] == [
+                ("Rice", 20, 26, 0.5, "mat", 100),
+                ("Dal", 150, 174, 10.5, "serving", 100),
+                ("Curd", 100, 60, 3.2, "serving", 100)]
+        records = c.get("/api/records?source=camera").get_json()
+        assert any(m["capture_id"] == "analysis-ok" and len(m["items"]) == 3 for m in records["meals"])
+        assert b"rice" in c.get("/capture/table").data
+        assert c.get("/api/captures").get_json()[0]["analysis"]["status"] == "done"
+
+        assert burst("analysis-ok", "cleared").status_code == 201
+        with app.app_context():
+            a = app.db().execute("SELECT eaten_pct, items FROM analyses WHERE meal_id = 'analysis-ok'").fetchone()
+            meal = app.db().execute("SELECT id, served_g, left_g FROM meals WHERE capture_id = 'analysis-ok'").fetchone()
+            assert meal["id"] == recorded_id and abs(meal["left_g"] - 90) < 0.1
+            updated_items = json.loads(a["items"])
+            assert abs(a["eaten_pct"] - (200 / 3)) < 0.1
+            assert [item["eaten_pct"] for item in updated_items] == [66.7, 66.7, 66.7]
+            assert app.db().execute("SELECT COUNT(*) FROM meals WHERE capture_id = 'analysis-ok'").fetchone()[0] == 1
+            stored = app.db().execute("SELECT eaten_pct FROM meal_items WHERE meal_id = ? ORDER BY id",
+                                      (recorded_id,)).fetchall()
+            assert [item[0] for item in stored] == [66.7, 66.7, 66.7]
+
+        assert burst("analysis-no-resident", "served", "").status_code == 201
+        with app.app_context():
+            status = app.db().execute("SELECT status FROM analyses WHERE meal_id = 'analysis-no-resident'").fetchone()[0]
+            assert status == "done"
+            fallback_meal = app.db().execute("SELECT resident_id, source FROM meals "
+                                             "WHERE capture_id = 'analysis-no-resident'").fetchone()
+            assert tuple(fallback_meal) == (1, "camera")
+
+        assert c.post("/capture/m/analysis-ok/unrecord").status_code == 302
+        with app.app_context():
+            assert app.db().execute("SELECT COUNT(*) FROM meals WHERE capture_id = 'analysis-ok'").fetchone()[0] == 0
+            assert app.db().execute("SELECT COUNT(*) FROM meal_items WHERE meal_id = ?", (recorded_id,)).fetchone()[0] == 0
+
+        calls_before_retake = len(identify_calls)
+        assert c.post("/capture/m/analysis-ok/delete").status_code == 302
+        with app.app_context():
+            assert app.db().execute("SELECT 1 FROM analyses WHERE meal_id = 'analysis-ok'").fetchone() is None
+        assert burst("analysis-ok", "served", 1).status_code == 201
+        assert len(identify_calls) == calls_before_retake + 1
+        assert burst("analysis-ok", "cleared", 1).status_code == 201
+        with app.app_context():
+            status = app.db().execute("SELECT status FROM analyses WHERE meal_id = 'analysis-ok'").fetchone()
+            assert status["status"] == "done"
+            linked_meal = app.db().execute("SELECT id FROM meals WHERE capture_id = 'analysis-ok'").fetchone()
+            assert linked_meal
+            assert app.db().execute("SELECT COUNT(*) FROM meal_items WHERE meal_id = ?",
+                                    (linked_meal["id"],)).fetchone()[0] > 0
+            app.db().execute("INSERT INTO alerts (resident_id, created, message, notified) "
+                             "VALUES (1, '2026-11-29T12:00', 'Keep this alert', '')")
+            app.db().commit()
+        assert b"dashboard entry too?" in c.get("/capture/m/analysis-ok").data
+        assert c.post("/capture/m/analysis-ok/delete").status_code == 302
+        with app.app_context():
+            assert app.db().execute("SELECT 1 FROM meals WHERE capture_id = 'analysis-ok'").fetchone() is None
+            assert app.db().execute("SELECT 1 FROM meal_items WHERE meal_id = ?",
+                                    (linked_meal["id"],)).fetchone() is None
+            assert app.db().execute("SELECT COUNT(*) FROM alerts WHERE message = 'Keep this alert'").fetchone()[0] == 1
+
+        with app.app_context():
+            app.db().execute(
+                "CREATE TRIGGER reject_auto_capture BEFORE INSERT ON meals WHEN NEW.capture_id = 'analysis-race' "
+                "BEGIN SELECT RAISE(ABORT, 'duplicate capture id'); END")
+            app.db().commit()
+        assert burst("analysis-race", "served", 1).status_code == 201
+        assert burst("analysis-race", "cleared", 1).status_code == 201
+        with app.app_context():
+            status = app.db().execute("SELECT status FROM analyses WHERE meal_id = 'analysis-race'").fetchone()
+            assert status["status"] == "done"
+            assert app.db().execute("SELECT 1 FROM meals WHERE capture_id = 'analysis-race'").fetchone() is None
+    finally:
+        (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_on_plate,
+         plate_items.items_eaten, plate_items.plate_eaten, plate_items.view) = originals
+
+
+def test_capture_analysis_uses_typical_serving_when_clustering_fails():
+    import cv2
+    import json
+    import numpy as np
+    import food_id
+    import plate_items
+
+    originals = food_id.available, food_id.identify, plate_items.items_on_plate
+    food_id.available = lambda: True
+    food_id.identify = lambda _image, _names: [{"name": "idli", "score": 0.95}]
+
+    def no_clusters(_image, _k):
+        raise ValueError("too little food found")
+
+    plate_items.items_on_plate = no_clusters
+    app, c = make(analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    try:
+        response = c.post("/capture/upload", content_type="multipart/form-data", data={
+            "meal_id": "serving-fallback", "phase": "served", "resident_id": "1",
+            "frames": [(BytesIO(encoded.tobytes()), f"{index}.jpg") for index in range(3)]})
+        assert response.status_code == 201
+        with app.app_context():
+            analysis = app.db().execute("SELECT * FROM analyses WHERE meal_id = 'serving-fallback'").fetchone()
+            [item] = json.loads(analysis["items"])
+            assert analysis["status"] == "done" and analysis["method"] == "serving"
+            assert (item["grams"], item["kcal"], item["protein_g"], item["carbs_g"], item["fat_g"],
+                    item["quantity"], item["eaten_pct"]) == (80, 116, 3.6, 24.0, 0.4, "serving", 100.0)
+            meal = app.db().execute("SELECT source, served_g, left_g FROM meals "
+                                    "WHERE capture_id = 'serving-fallback'").fetchone()
+            assert tuple(meal) == ("camera", 80, 0)
+    finally:
+        food_id.available, food_id.identify, plate_items.items_on_plate = originals
+
+
+def test_leftovers_uses_grams_weighted_intake():
+    import cv2
+    import numpy as np
+    import food_id
+    import plate_items
+
+    originals = (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_on_plate,
+                 plate_items.items_eaten, plate_items.view)
+    foods = {food["name"]: food for food in load_foods(os.path.join(
+        os.path.dirname(__file__), "..", "data", "foods.csv"))}
+    assert foods["rice"]["g_per_cm2"] != foods["dal"]["g_per_cm2"]
+    food_id.available = lambda: True
+    food_id.identify = lambda _image, _names: [
+        {"name": "rice", "score": 0.9}, {"name": "dal", "score": 0.88}]
+    food_id.classify_regions = lambda _regions, _names: ["rice", "dal"]
+    plate_items.items_on_plate = lambda _image, _k: [
+        {"x": -0.02, "y": 0, "area_cm2": 10, "method": "mat"},
+        {"x": 0.02, "y": 0, "area_cm2": 10, "method": "mat"}]
+    plate_items.items_eaten = lambda _served, _cleared, _k: [
+        {"x": -0.02, "y": 0, "served_cm2": 10, "eaten_pct": 0, "method": "mat"},
+        {"x": 0.02, "y": 0, "served_cm2": 10, "eaten_pct": 100, "method": "mat"}]
+    plate_items.view = lambda _image: (np.full((300, 300, 3), 100, np.uint8), "mat")
+    app, c = make(analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+
+    def burst(meal_id, phase):
+        return c.post("/capture/upload", content_type="multipart/form-data", data={
+            "meal_id": meal_id, "phase": phase, "resident_id": "1",
+            "frames": [(BytesIO(jpeg), f"{phase}-{index}.jpg") for index in range(3)]})
+
+    try:
+        assert burst("weighted-left", "served").status_code == 201
+        assert burst("weighted-left", "cleared").status_code == 201
+        expected_grams = {
+            name: nutrition(foods[name], 10 * foods[name]["g_per_cm2"])["grams"] for name in ("rice", "dal")}
+        expected_served = sum(expected_grams.values())
+        expected_left = expected_grams["rice"]
+        expected_eaten_pct = 100 * (1 - expected_left / expected_served)
+        with app.app_context():
+            meal = app.db().execute("SELECT served_g, left_g FROM meals WHERE capture_id = 'weighted-left'").fetchone()
+            analysis = app.db().execute("SELECT eaten_pct, items FROM analyses WHERE meal_id = 'weighted-left'").fetchone()
+            assert meal["served_g"] == expected_served
+            assert abs(meal["left_g"] - expected_left) < 1e-9
+            assert abs(analysis["eaten_pct"] - expected_eaten_pct) < 1e-9
+
+        assert burst("scale-left", "served").status_code == 201
+        with app.app_context():
+            scale_meal = app.db().execute(
+                "SELECT id FROM meals WHERE capture_id = 'scale-left'").fetchone()
+            app.db().execute("UPDATE meals SET served_g = 300, source = 'scale' WHERE id = ?",
+                             (scale_meal["id"],))
+            app.db().execute("UPDATE meal_items SET grams = CASE lower(name) "
+                             "WHEN 'rice' THEN 400 WHEN 'dal' THEN 125 END WHERE meal_id = ?",
+                             (scale_meal["id"],))
+            app.db().commit()
+        assert burst("scale-left", "cleared").status_code == 201
+        with app.app_context():
+            scale_meal = app.db().execute(
+                "SELECT id, served_g, left_g FROM meals WHERE capture_id = 'scale-left'").fetchone()
+            scale_items = app.db().execute(
+                "SELECT grams, eaten_pct FROM meal_items WHERE meal_id = ? ORDER BY id",
+                (scale_meal["id"],)).fetchall()
+            weighted_pct = sum(item["grams"] * item["eaten_pct"] for item in scale_items) / sum(
+                item["grams"] for item in scale_items)
+            assert scale_meal["served_g"] == 300
+            assert 0 <= scale_meal["left_g"] <= 300
+            assert abs(scale_meal["left_g"] - 300 * (1 - weighted_pct / 100)) < 1e-9
+    finally:
+        (food_id.available, food_id.identify, food_id.classify_regions,
+         plate_items.items_on_plate, plate_items.items_eaten, plate_items.view) = originals
+
+
+def test_low_intake_alert_created_when_leftovers_complete_streak():
+    import cv2
+    import numpy as np
+    import food_id
+    import plate_items
+
+    originals = (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_on_plate,
+                 plate_items.items_eaten, plate_items.view)
+    food_id.available = lambda: True
+    food_id.identify = lambda _image, _names: [{"name": "rice", "score": 0.9}]
+    food_id.classify_regions = lambda _regions, _names: ["rice"]
+
+    def no_clusters(_image, _k):
+        raise ValueError("too little food found")
+
+    plate_items.items_on_plate = no_clusters
+    plate_items.items_eaten = lambda _served, _cleared, _k: [
+        {"x": 0, "y": 0, "served_cm2": 10, "eaten_pct": 20, "method": "mat"}]
+    plate_items.view = lambda _image: (np.full((300, 300, 3), 100, np.uint8), "mat")
+    app, c = make(seeded=False, analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+    try:
+        with app.app_context():
+            rid = app.db().execute(
+                "INSERT INTO residents (name, low_pct, streak) VALUES ('Alert test', 50, 3)").lastrowid
+            app.record_meal(rid, "2026-10-14T10:00", "Earlier 1", 100, 60, "manual")
+            app.record_meal(rid, "2026-10-14T11:00", "Earlier 2", 100, 60, "manual")
+            assert app.db().execute("SELECT COUNT(*) FROM alerts WHERE resident_id = ?", (rid,)).fetchone()[0] == 0
+
+        def burst(phase):
+            return c.post("/capture/upload", content_type="multipart/form-data", data={
+                "meal_id": "leftovers-alert", "phase": phase, "resident_id": str(rid),
+                "frames": [(BytesIO(jpeg), f"{phase}-{index}.jpg") for index in range(3)]})
+
+        assert burst("served").status_code == 201
+        with app.app_context():
+            assert app.db().execute("SELECT COUNT(*) FROM alerts WHERE resident_id = ?", (rid,)).fetchone()[0] == 0
+        assert burst("cleared").status_code == 201
+        with app.app_context():
+            alerts = app.db().execute(
+                "SELECT message FROM alerts WHERE resident_id = ? AND message NOT LIKE '%protein%'", (rid,)).fetchall()
+            assert len(alerts) == 1 and "ate under 50%" in alerts[0]["message"]
+    finally:
+        (food_id.available, food_id.identify, food_id.classify_regions,
+         plate_items.items_on_plate, plate_items.items_eaten, plate_items.view) = originals
+
+
+def test_leftovers_alert_state_excludes_current_meal():
+    import cv2
+    import numpy as np
+    import food_id
+    import plate_items
+
+    originals = (food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_on_plate,
+                 plate_items.items_eaten, plate_items.view)
+    food_id.available = lambda: True
+    food_id.identify = lambda _image, _names: [{"name": "rice", "score": 0.9}]
+    food_id.classify_regions = lambda _regions, _names: ["rice"]
+
+    def no_clusters(_image, _k):
+        raise ValueError("too little food found")
+
+    plate_items.items_on_plate = no_clusters
+    plate_items.items_eaten = lambda _served, _cleared, _k: [
+        {"x": 0, "y": 0, "served_cm2": 10, "eaten_pct": 40, "method": "mat"}]
+    plate_items.view = lambda _image: (np.full((300, 300, 3), 100, np.uint8), "mat")
+    app, c = make(seeded=False, analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+    try:
+        with app.app_context():
+            prior_rid = app.db().execute(
+                "INSERT INTO residents (name, low_pct, streak) VALUES ('Prior streak', 50, 2)").lastrowid
+            new_rid = app.db().execute(
+                "INSERT INTO residents (name, low_pct, streak) VALUES ('New streak', 50, 2)").lastrowid
+            app.record_meal(prior_rid, "2026-10-14T10:00", "A", 100, 60, "manual")
+            _, alert = app.record_meal(prior_rid, "2026-10-14T11:00", "B", 100, 60, "manual")
+            assert alert and app.db().execute(
+                "SELECT COUNT(*) FROM alerts WHERE resident_id = ?", (prior_rid,)).fetchone()[0] == 1
+
+        def burst(meal_id, phase, resident_id):
+            return c.post("/capture/upload", content_type="multipart/form-data", data={
+                "meal_id": meal_id, "phase": phase, "resident_id": str(resident_id),
+                "frames": [(BytesIO(jpeg), f"{meal_id}-{phase}-{index}.jpg") for index in range(3)]})
+
+        assert burst("prior-streak", "served", prior_rid).status_code == 201
+        assert burst("prior-streak", "cleared", prior_rid).status_code == 201
+        with app.app_context():
+            assert app.db().execute(
+                "SELECT COUNT(*) FROM alerts WHERE resident_id = ?", (prior_rid,)).fetchone()[0] == 1
+
+        assert burst("leftovers-a", "served", new_rid).status_code == 201
+        assert burst("leftovers-a", "cleared", new_rid).status_code == 201
+        with app.app_context():
+            assert app.db().execute(
+                "SELECT COUNT(*) FROM alerts WHERE resident_id = ?", (new_rid,)).fetchone()[0] == 0
+        assert burst("leftovers-b", "served", new_rid).status_code == 201
+        assert burst("leftovers-b", "cleared", new_rid).status_code == 201
+        with app.app_context():
+            assert app.db().execute(
+                "SELECT COUNT(*) FROM alerts WHERE resident_id = ?", (new_rid,)).fetchone()[0] == 1
+    finally:
+        (food_id.available, food_id.identify, food_id.classify_regions,
+         plate_items.items_on_plate, plate_items.items_eaten, plate_items.view) = originals
+
+
+def test_dashboard_eaten_percent_excludes_unmeasured_camera_meals():
+    app, c = make(seeded=False)
+    with app.app_context():
+        rid = app.db().execute("INSERT INTO residents (name) VALUES ('Dashboard test')").lastrowid
+        app.record_meal(rid, "2026-10-14T12:00", "Served only", 100, 0, "camera")
+
+    fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
+    assert b'<div class="muted">eaten</div>' not in fragment
+    assert re.search(
+        rb'<tr><td>[^<]*</td>\s*<td class="num">1</td>\s*'
+        rb'(?:<td class="num">\xe2\x80\x93</td>\s*){5}</tr>', fragment)
+
+
+def test_dashboard_nutrition_totals_are_eaten_weighted():
+    app, c = make(seeded=False)
+    with app.app_context():
+        rid = app.db().execute("INSERT INTO residents (name) VALUES ('Nutrition dashboard')").lastrowid
+        app.record_meal(rid, "2026-10-14T12:00", "Rice", 100, 50, "manual", items=[{
+            "name": "Rice", "grams": 100, "kcal": 100, "protein_g": 10, "carbs_g": 20, "fat_g": 5,
+            "quantity": "serving", "eaten_pct": 50}])
+
+    fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
+    assert b'<div class="big">50</div><div class="muted">kcal eaten</div>' in fragment
+    assert b"<caption>Nutrition eaten</caption>" in fragment
+    assert re.search(rb'<tr><td>[^<]*</td>\s*<td class="num">1</td>\s*<td class="num">50</td>', fragment)
+    assert re.search(rb'<tr class="total">.*?<th class="num">100</th>', fragment, re.S)
+
+
+def test_three_served_captures_are_dashboard_entries():
+    import cv2
+    import food_id
+    import numpy as np
+    import plate_items
+
+    originals = food_id.available, food_id.identify, food_id.classify_regions, plate_items.items_on_plate, plate_items.view
+    food_id.available = lambda: True
+    food_id.identify = lambda _image, _names: [{"name": "rice", "score": 0.9}]
+    food_id.classify_regions = lambda _regions, _names: ["rice"]
+    plate_items.items_on_plate = lambda _image, _k: [
+        {"x": 0, "y": 0, "area_cm2": 10, "method": "mat"}]
+    plate_items.view = lambda _image: (np.full((300, 300, 3), 100, np.uint8), "mat")
+    app, c = make(analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    labels = [f"Dashboard test {index}" for index in range(3)]
+    try:
+        for index, label in enumerate(labels):
+            response = c.post("/capture/upload", content_type="multipart/form-data", data={
+                "meal_id": f"dashboard-{index}", "phase": "served", "resident_id": "1", "label": label,
+                "frames": [(BytesIO(encoded.tobytes()), f"{index}-{frame}.jpg") for frame in range(3)]})
+            assert response.status_code == 201
+        with app.app_context():
+            day = app.db().execute(
+                "SELECT substr(served_at, 1, 10) FROM meals WHERE capture_id = 'dashboard-0'").fetchone()[0]
+            assert app.db().execute(
+                "SELECT COUNT(*) FROM meals WHERE capture_id LIKE 'dashboard-%' AND substr(served_at, 1, 10) = ?",
+                (day,)).fetchone()[0] == 3
+        page = c.get(f"/r/1?day={day}")
+        fragment = c.get(f"/r/1/data?day={day}")
+        assert page.status_code == fragment.status_code == 200
+        assert b"Rice" in page.data and b"Rice" in fragment.data
+        assert all(label.encode() in fragment.data for label in labels)
+        assert b"kcal,protein_g,carbs_g,fat_g" in c.get("/records/meals.csv").data
+    finally:
+        (food_id.available, food_id.identify, food_id.classify_regions,
+         plate_items.items_on_plate, plate_items.view) = originals
+
+
+def test_thread_analysis_queues_phases_and_deduplicates():
+    import cv2
+    import food_id
+    import numpy as np
+    import plate_items
+
+    originals = food_id.available, food_id.identify, plate_items.plate_eaten
+    original_thread = app_module.threading.Thread
+    served_identify_started, release_served_identify = threading.Event(), threading.Event()
+    reidentify_started, release_reidentify = threading.Event(), threading.Event()
+    calls, calls_lock, threads = [], threading.Lock(), []
+
+    def identify(_image, _names):
+        with calls_lock:
+            calls.append(len(calls) + 1)
+            call_number = len(calls)
+        if call_number == 1:
+            served_identify_started.set()
+            if not release_served_identify.wait(10):
+                raise TimeoutError("served identify timed out")
+        elif call_number == 2:
+            reidentify_started.set()
+            if not release_reidentify.wait(10):
+                raise TimeoutError("reanalysis identify timed out")
+        return [{"name": "rice", "score": 0.9}]
+
+    food_id.available = lambda: True
+    food_id.identify = identify
+    plate_items.plate_eaten = lambda *_: {
+        "method": "plate", "eaten_pct": 50, "served_cm2": 10, "left_cm2": 5, "eaten_area_pct": 50}
+    app, c = make(analyse="thread")
+
+    def tracked_thread(*args, **kwargs):
+        thread = original_thread(*args, **kwargs)
+        threads.append(thread)
+        return thread
+
+    app_module.threading.Thread = tracked_thread
+
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+
+    def burst(phase):
+        return c.post("/capture/upload", content_type="multipart/form-data", data={
+            "meal_id": "thread-pending", "phase": phase, "resident_id": "1",
+            "frames": [(BytesIO(jpeg), f"{i}.jpg") for i in range(3)]})
+
+    try:
+        assert burst("served").status_code == 201
+        assert served_identify_started.wait(5)
+        assert len(threads) == 1
+        assert burst("cleared").status_code == 201
+        assert len(threads) == 2
+
+        release_served_identify.set()
+        for thread in tuple(threads):
+            thread.join(10)
+            assert not thread.is_alive()
+        with app.app_context():
+            analysis = app.db().execute(
+                "SELECT status FROM analyses WHERE meal_id = 'thread-pending'").fetchone()
+            meal = app.db().execute(
+                "SELECT source FROM meals WHERE capture_id = 'thread-pending'").fetchone()
+            assert analysis and analysis["status"] == "done"
+            assert meal and meal["source"] == "camera"
+
+        assert c.post("/capture/m/thread-pending/analyse").status_code == 302
+        assert reidentify_started.wait(5)
+        assert len(threads) == 3
+        assert c.post("/capture/m/thread-pending/analyse").status_code == 302
+        assert len(threads) == 3
+        release_reidentify.set()
+        threads[-1].join(10)
+        assert not threads[-1].is_alive()
+        assert len(calls) == 2
+        with app.app_context():
+            analysis = app.db().execute(
+                "SELECT status FROM analyses WHERE meal_id = 'thread-pending'").fetchone()
+            assert analysis and analysis["status"] == "done"
+    finally:
+        release_served_identify.set()
+        release_reidentify.set()
+        for thread in tuple(threads):
+            thread.join(10)
+        app_module.threading.Thread = original_thread
+        food_id.available, food_id.identify, plate_items.plate_eaten = originals
+
+
+def test_capture_analysis_error_and_unavailable():
+    import cv2
+    import numpy as np
+    import food_id
+    import plate_items
+
+    originals = (food_id.available, food_id.identify, plate_items.items_eaten, plate_items.plate_eaten)
+    app, c = make(analyse="sync")
+    ok, encoded = cv2.imencode(".jpg", np.full((100, 120, 3), 100, np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+
+    def burst(mid, phase):
+        return c.post("/capture/upload", content_type="multipart/form-data", data={
+            "meal_id": mid, "phase": phase, "resident_id": "1",
+            "frames": [(BytesIO(jpeg), "f.jpg")]})
+
+    try:
+        food_id.available = lambda: True
+        food_id.identify = lambda _image, _names: [{"name": "rice", "score": 0.9}, {"name": "dal", "score": 0.88}]
+        plate_items.items_eaten = lambda *_: (_ for _ in ()).throw(ValueError("segmentation failed"))
+        plate_items.plate_eaten = lambda *_: (_ for _ in ()).throw(ValueError("no plate found"))
+        assert burst("analysis-error", "served").status_code == 201
+        assert burst("analysis-error", "cleared").status_code == 201
+        with app.app_context():
+            status = app.db().execute("SELECT status, error FROM analyses WHERE meal_id = 'analysis-error'").fetchone()
+            assert status["status"] == "error" and status["error"] == "no plate found"
+            meal = app.db().execute("SELECT id, source, left_g FROM meals WHERE capture_id = 'analysis-error'").fetchone()
+            assert meal and meal["source"] == "camera" and meal["left_g"] == 0
+            assert app.db().execute("SELECT eaten_pct FROM meal_items WHERE meal_id = ?", (meal["id"],)).fetchall()[0][0] == 100
+
+        food_id.available = lambda: False
+        assert burst("analysis-unavailable", "served").status_code == 201
+        with app.app_context():
+            status = app.db().execute("SELECT status, error FROM analyses WHERE meal_id = 'analysis-unavailable'").fetchone()
+            assert status["status"] == "unavailable"
+            assert status["error"] == "install requirements-food.txt to identify food"
+    finally:
+        (food_id.available, food_id.identify, plate_items.items_eaten, plate_items.plate_eaten) = originals
+
+
+def test_records_pages_render():
+    _app, c = make()
+    for url in ("/records", "/records/data", "/records?resident=1&q=dal&page=2"):
+        assert c.get(url).status_code == 200, url
 
 
 if __name__ == "__main__":
