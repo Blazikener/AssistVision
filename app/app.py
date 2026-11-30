@@ -144,7 +144,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     def backfill_nutrition(d):
         """Meals saved before calories/carbs/fat existed: estimate them from the food list."""
-        rows = d.execute("SELECT i.id, i.meal_id, i.name, i.grams, m.served_g FROM meal_items i "
+        rows = d.execute("SELECT i.id, i.meal_id, i.name, i.grams, m.served_g, m.source FROM meal_items i "
                          "JOIN meals m ON m.id = i.meal_id WHERE i.kcal IS NULL").fetchall()
         if not rows:
             return
@@ -152,16 +152,23 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             catalog = {food["name"].lower(): food for food in load_foods(app.config["FOODS"])}
         except (OSError, KeyError, ValueError):
             return
+        typical = sum(food["serving_g"] for food in catalog.values()) / len(catalog) if catalog else 0
         by_meal = {}
         for row in rows:
             by_meal.setdefault(row["meal_id"], []).append(row)
         for items in by_meal.values():
             known = [(row, catalog[row["name"].lower()]) for row in items if row["name"].lower() in catalog]
-            servings = sum(food["serving_g"] for row, food in known if row["grams"] is None)
+            unweighed = [row for row in items if row["grams"] is None]
+            # glasses/photo meals store a nominal 100-unit serving, not grams
+            weighed = items[0]["source"] not in ("glasses", "photo")
+            servings = sum(catalog[row["name"].lower()]["serving_g"] if row["name"].lower() in catalog else typical
+                           for row in unweighed)
+            share = items[0]["served_g"] - sum(row["grams"] for row in items if row["grams"] is not None)
             for row, food in known:
                 grams = row["grams"]
                 if grams is None:
-                    grams = row["served_g"] * food["serving_g"] / servings if servings else food["serving_g"]
+                    grams = (share * food["serving_g"] / servings if weighed and servings and share > 0
+                             else food["serving_g"])
                 n = nutrition(food, grams)
                 d.execute("UPDATE meal_items SET grams = ?, kcal = ?, carbs_g = ?, fat_g = ?, "
                           "quantity = coalesce(quantity, 'serving') WHERE id = ?",

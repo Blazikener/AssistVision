@@ -750,7 +750,11 @@ CREATE TABLE meal_items (id INTEGER PRIMARY KEY, meal_id INTEGER NOT NULL, name 
   protein_g REAL NOT NULL, eaten_pct REAL NOT NULL);
 INSERT INTO residents (name) VALUES ('Old');
 INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source) VALUES (1, '2026-10-14T08:00', 'Idli', 200, 0, 'camera');
-INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (1, 'Idli', 4, 100), (1, 'Unknown dish', 1, 100);
+INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (1, 'Idli', 4, 100);
+INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source) VALUES (1, '2026-10-14T13:00', 'Mixed', 300, 0, 'camera');
+INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (2, 'Idli', 4, 100), (2, 'Unknown dish', 1, 100);
+INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source) VALUES (1, '2026-10-14T19:00', 'Glasses', 100, 40, 'glasses');
+INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (3, 'Idli', 4, 60);
 """)
     old.commit()
     old.close()
@@ -760,7 +764,10 @@ INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (1, 'Idli', 
         rows = app.db().execute("SELECT name, grams, kcal, carbs_g, fat_g, protein_g FROM meal_items ORDER BY id").fetchall()
     assert rows[0]["grams"] == 200 and rows[0]["kcal"] == nutrition(idli, 200)["kcal"] and rows[0]["carbs_g"] is not None
     assert rows[0]["protein_g"] == 4
-    assert rows[1]["kcal"] is None
+    typical = sum(f["serving_g"] for f in load_foods(app.config["FOODS"])) / len(load_foods(app.config["FOODS"]))
+    assert rows[1]["grams"] == nutrition(idli, 300 * idli["serving_g"] / (idli["serving_g"] + typical))["grams"]
+    assert rows[2]["kcal"] is None
+    assert rows[3]["grams"] == nutrition(idli, idli["serving_g"])["grams"]
 
 
 def test_three_served_captures_are_dashboard_entries():
