@@ -1,11 +1,18 @@
 {% set t = day_data.totals %}
+<div class="goals">
+  {% for p in day_data.progress %}
+  <div class="goal goal-{{ p.key }}">
+    <div class="goal-label">{{ p.label }}</div>
+    <div class="goal-value"><span class="big">{{ p.value|round|int if p.key == 'kcal' else p.value }}</span>
+      <span class="muted">/ {{ p.goal|round|int }} {{ p.unit }}</span></div>
+    <div class="bar" role="progressbar" aria-label="{{ p.label }}" aria-valuenow="{{ p.pct }}" aria-valuemin="0" aria-valuemax="100"><span style="width:{{ p.pct }}%"></span></div>
+    <div class="muted small-note">{% if p.value >= p.goal %}Goal reached{% else %}{{ (p.goal - p.value)|round|int }} {{ p.unit }} to go{% endif %}</div>
+  </div>
+  {% endfor %}
+</div>
 <div class="tiles">
-  <div><div class="big">{{ t.entries }}</div><div class="muted">entries</div></div>
-  <div><div class="big">{{ t.kcal if t.kcal is not none else '–' }}</div><div class="muted">kcal eaten</div></div>
-  <div><div class="big">{{ t.protein_g if t.protein_g is not none else '–' }} g</div><div class="muted">protein eaten</div></div>
-  <div><div class="big">{{ t.carbs_g if t.carbs_g is not none else '–' }} g</div><div class="muted">carbs eaten</div></div>
-  <div><div class="big">{{ t.fat_g if t.fat_g is not none else '–' }} g</div><div class="muted">fat eaten</div></div>
-  <div><div class="big">{{ t.grams|round|int }} g</div><div class="muted">served</div></div>
+  <div><div class="big">{{ t.entries }}</div><div class="muted">meals logged</div></div>
+  <div><div class="big">{{ t.grams|round|int }} g</div><div class="muted">food served</div></div>
   {% if t.eaten_pct is not none %}<div><div class="big">{{ t.eaten_pct|pct }}</div><div class="muted">eaten</div></div>{% endif %}
 </div>
 <h2>Entries · {{ day_data.day|dlong }}</h2>
@@ -13,16 +20,23 @@
   {% for m in day_data.meals %}
   <section class="panel">
     <div class="row head">
-      <div class="row">
+      <div class="row entry-head">
         {% if m.capture_thumb %}<img class="capture-thumb" src="{{ m.capture_thumb }}" alt="Served meal">{% endif %}
-        <div><h3>{{ m.served_at|hm }} · {{ m.label or 'Meal' }}</h3>
-                  </div>
+        <div><div class="entry-time">{{ m.served_at|hm }}</div>
+          <div class="entry-title">{{ m.label or 'Meal' }}</div>
+          <div class="chips">
+            {% if m.kcal is not none %}<span class="chip">{{ m.kcal|round|int }} kcal</span>{% endif %}
+            {% if m.protein_g is not none %}<span class="chip">Protein {{ m.protein_g }} g</span>{% endif %}
+            {% if m.carbs_g is not none %}<span class="chip">Carbs {{ m.carbs_g }} g</span>{% endif %}
+            {% if m.fat_g is not none %}<span class="chip">Fat {{ m.fat_g }} g</span>{% endif %}
+          </div>
+        </div>
       </div>
       {% if m.capture_id %}<a class="btn ghost" href="{{ url_for('capture_detail', meal_id=m.capture_id) }}">Open entry</a>{% endif %}
     </div>
     <div class="scroll">
       <table class="list">
-        <thead><tr><th>Food</th><th class="num">Grams</th><th class="num">kcal</th><th class="num">Protein</th><th class="num">Carbs</th><th class="num">Fat</th><th class="num">Eaten</th><th>Quantity</th></tr></thead>
+        <thead><tr><th>Food</th><th class="num">Amount</th><th class="num">Calories</th><th class="num">Protein (g)</th><th class="num">Carbs (g)</th><th class="num">Fat (g)</th><th class="num">Eaten</th><th>How measured</th></tr></thead>
         <tbody>
         {% if m['items'] %}
           {% for item in m['items'] %}
@@ -36,7 +50,7 @@
             <td class="num">{{ item.eaten_pct|pct }}</td>
             <td>{% if item.quantity == 'mat' %}<span class="tag">measured (mat)</span>
                 {% elif item.quantity == 'plate' %}<span class="tag">estimated (plate)</span>
-                {% elif item.quantity == 'serving' %}<span class="tag">typical serving</span>{% else %}<span class="muted">–</span>{% endif %}</td>
+                {% elif item.quantity == 'serving' %}<span class="tag">typical serving</span>{% endif %}</td>
           </tr>
           {% endfor %}
         {% else %}
@@ -54,12 +68,13 @@
     </div>
   </section>
   {% endfor %}
-{% else %}<p class="muted">No entries for this day. <a href="{{ url_for('capture') }}">Capture a meal</a>.</p>{% endif %}
+{% else %}<div class="empty"><p>No meals logged for this day yet.</p>
+  <a class="btn" href="{{ url_for('capture') }}">Capture &amp; analyse a meal</a></div>{% endif %}
 
 <h2>Last 7 days</h2>
 <div class="scroll"><table class="list">
   <caption>Nutrition eaten</caption>
-  <thead><tr><th>Day</th><th class="num">Entries</th><th class="num">kcal</th><th class="num">Protein</th><th class="num">Carbs</th><th class="num">Fat</th><th class="num">Eaten</th></tr></thead>
+  <thead><tr><th>Day</th><th class="num">Meals</th><th class="num">Calories</th><th class="num">Protein (g)</th><th class="num">Carbs (g)</th><th class="num">Fat (g)</th><th class="num">Eaten</th></tr></thead>
   <tbody>{% for day in day_data.week %}
     <tr><td>{{ day.day|dshort }}</td><td class="num">{{ day.entries }}</td>
       <td class="num">{{ day.kcal if day.kcal is not none else '–' }}</td>

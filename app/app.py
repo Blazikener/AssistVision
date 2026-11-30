@@ -53,7 +53,8 @@ from intake import (
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS residents (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, notes TEXT,
-  low_pct REAL NOT NULL DEFAULT 50, streak INTEGER NOT NULL DEFAULT 3, weight_kg REAL);
+  low_pct REAL NOT NULL DEFAULT 50, streak INTEGER NOT NULL DEFAULT 3, weight_kg REAL,
+  kcal_goal REAL, protein_goal REAL, carbs_goal REAL, fat_goal REAL);
 CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, resident_id INTEGER NOT NULL, name TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('family', 'doctor')), reach TEXT);
 CREATE TABLE IF NOT EXISTS meals (id INTEGER PRIMARY KEY, resident_id INTEGER NOT NULL, served_at TEXT NOT NULL,
@@ -71,6 +72,7 @@ CREATE TABLE IF NOT EXISTS analyses (meal_id TEXT PRIMARY KEY, updated TEXT NOT 
   kcal REAL, carbs_g REAL, fat_g REAL, grams REAL);
 """
 
+DEFAULT_GOALS = {"kcal": 1800, "protein_g": 50, "carbs_g": 225, "fat_g": 60}
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 MEAL_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 GLASSES_ERRORS = (OSError, urllib.error.URLError, ValueError, KeyError, glasses_client.GlassesError)
@@ -122,7 +124,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 g.db.execute("ALTER TABLE meals ADD COLUMN capture_id TEXT")
             except sqlite3.OperationalError:
                 pass
-            for table, column in (("meal_items", "grams REAL"), ("meal_items", "kcal REAL"),
+            for table, column in (("residents", "kcal_goal REAL"), ("residents", "protein_goal REAL"),
+                                  ("residents", "carbs_goal REAL"), ("residents", "fat_goal REAL"),
+                                  ("meal_items", "grams REAL"), ("meal_items", "kcal REAL"),
                                   ("meal_items", "carbs_g REAL"), ("meal_items", "fat_g REAL"),
                                   ("meal_items", "quantity TEXT"),
                                   ("analyses", "kcal REAL"), ("analyses", "carbs_g REAL"),
@@ -133,7 +137,43 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     pass
             g.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS meals_capture ON meals(capture_id) "
                          "WHERE capture_id IS NOT NULL")
+            if not app.config.get("BACKFILLED"):
+                backfill_nutrition(g.db)
+                app.config["BACKFILLED"] = True
         return g.db
+
+    def backfill_nutrition(d):
+        """Meals saved before calories/carbs/fat existed: estimate them from the food list."""
+        rows = d.execute("SELECT i.id, i.meal_id, i.name, i.grams, m.served_g FROM meal_items i "
+                         "JOIN meals m ON m.id = i.meal_id WHERE i.kcal IS NULL").fetchall()
+        if not rows:
+            return
+        try:
+            catalog = {food["name"].lower(): food for food in load_foods(app.config["FOODS"])}
+        except (OSError, KeyError, ValueError):
+            return
+        by_meal = {}
+        for row in rows:
+            by_meal.setdefault(row["meal_id"], []).append(row)
+        for items in by_meal.values():
+            known = [(row, catalog[row["name"].lower()]) for row in items if row["name"].lower() in catalog]
+            servings = sum(food["serving_g"] for row, food in known if row["grams"] is None)
+            for row, food in known:
+                grams = row["grams"]
+                if grams is None:
+                    grams = row["served_g"] * food["serving_g"] / servings if servings else food["serving_g"]
+                n = nutrition(food, grams)
+                d.execute("UPDATE meal_items SET grams = ?, kcal = ?, carbs_g = ?, fat_g = ?, "
+                          "quantity = coalesce(quantity, 'serving') WHERE id = ?",
+                          (n["grams"], n["kcal"], n["carbs_g"], n["fat_g"], row["id"]))
+        d.commit()
+
+    def goals(r):
+        weight = r["weight_kg"]
+        return {"kcal": r["kcal_goal"] or DEFAULT_GOALS["kcal"],
+                "protein_g": r["protein_goal"] or (round(PROTEIN_G_PER_KG * weight) if weight else DEFAULT_GOALS["protein_g"]),
+                "carbs_g": r["carbs_goal"] or DEFAULT_GOALS["carbs_g"],
+                "fat_g": r["fat_goal"] or DEFAULT_GOALS["fat_g"]}
 
     @app.teardown_appcontext
     def close(_):
@@ -405,9 +445,11 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             weight = float(f["weight_kg"]) if f.get("weight_kg", "").strip() else None
             low_pct = min(100.0, max(1.0, float(f.get("low_pct") or 50)))
             streak = min(10, max(1, int(f.get("streak") or 3)))
+            targets = [max(1.0, float(f[key])) if f.get(key, "").strip() else None
+                       for key in ("kcal_goal", "protein_goal", "carbs_goal", "fat_goal")]
         except (TypeError, ValueError):
             abort(400)
-        return name, age, weight, f.get("notes", "").strip(), low_pct, streak
+        return (name, age, weight, f.get("notes", "").strip(), low_pct, streak, *targets)
 
     @app.get("/residents/new")
     def resident_new():
@@ -418,8 +460,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         values = resident_form_values()
         if values is None:
             abort(400)
-        rid = db().execute("INSERT INTO residents (name, age, weight_kg, notes, low_pct, streak) "
-                           "VALUES (?,?,?,?,?,?)", values).lastrowid
+        rid = db().execute("INSERT INTO residents (name, age, weight_kg, notes, low_pct, streak, "
+                           "kcal_goal, protein_goal, carbs_goal, fat_goal) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                           values).lastrowid
         db().commit()
         return redirect(url_for("dashboard", rid=rid))
 
@@ -436,8 +479,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         values = resident_form_values()
         if values is None:
             abort(400)
-        db().execute("UPDATE residents SET name = ?, age = ?, weight_kg = ?, notes = ?, low_pct = ?, streak = ? "
-                     "WHERE id = ?", (*values, rid))
+        db().execute("UPDATE residents SET name = ?, age = ?, weight_kg = ?, notes = ?, low_pct = ?, streak = ?, "
+                     "kcal_goal = ?, protein_goal = ?, carbs_goal = ?, fat_goal = ? WHERE id = ?", (*values, rid))
         db().commit()
         return redirect(url_for("dashboard", rid=rid))
 
@@ -567,7 +610,12 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             "SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,))]
         alerts = [dict(row) for row in db().execute(
             "SELECT * FROM alerts WHERE resident_id = ? ORDER BY created DESC, id DESC LIMIT 5", (rid,))]
-        return {"day": selected.isoformat(), "meals": day_meals, "totals": totals_day,
+        targets = goals(resident(rid))
+        progress = [{"key": key, "label": label, "unit": unit, "value": totals_day[key] or 0, "goal": targets[key],
+                     "pct": min(100, round(100 * (totals_day[key] or 0) / targets[key]))}
+                    for key, label, unit in (("kcal", "Calories", "kcal"), ("protein_g", "Protein", "g"),
+                                             ("carbs_g", "Carbs", "g"), ("fat_g", "Fat", "g"))]
+        return {"day": selected.isoformat(), "meals": day_meals, "totals": totals_day, "progress": progress,
                 "week": week, "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
 
     @app.get("/r/<int:rid>/data")

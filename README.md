@@ -99,7 +99,9 @@ Quantity is measured with the printed marker mat when available, estimated from
 the outline of an assumed 25 cm plate otherwise, or set to a typical serving if
 neither measurement works. Nutrition is calculated from the editable,
 approximate per-100-g values in `data/foods.csv`. The dashboard also shows a meal
-log, daily nutrition totals, low-intake alerts and a printable weekly report.
+log, progress toward daily calorie, protein, carb and fat goals (set them under
+**Profile & goals**), low-intake alerts and a printable weekly report. Meals saved
+by older versions get calories, carbs and fat filled in from `data/foods.csv`.
 
     python app/app.py --seed      # one fictional demo resident on http://localhost:5000
     python app/app.py --seed --glasses 192.168.1.42   # glasses IP from the serial monitor
