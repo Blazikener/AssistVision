@@ -1280,9 +1280,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", action="store_true")
     ap.add_argument("--port", type=int, default=5000)
+    ap.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to allow other devices on the network (no login)")
     ap.add_argument("--glasses", help="camera glasses IP/hostname (default: assistvision-glasses.local)")
     a = ap.parse_args()
     application = create_app(glasses=a.glasses)
     if a.seed:
         seed(application, date.today())
-    application.run(host="0.0.0.0", port=a.port)
+    application.run(host=a.host, port=a.port)
