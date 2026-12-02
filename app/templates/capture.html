@@ -104,7 +104,7 @@
       const body = element("tbody");
       analysis.items.forEach(item => {
         const row = element("tr");
-        const quantity = item.quantity === "mat" ? "measured (mat)" :
+        const quantity = item.quantity === "mat" ? "estimated (mat)" :
           item.quantity === "plate" ? "estimated (plate)" : "typical serving";
         row.append(element("td", item.name));
         [[item.grams, " g"], [item.kcal, ""], [item.protein_g, " g"], [item.carbs_g, " g"], [item.fat_g, " g"]]
@@ -124,7 +124,7 @@
       card.append(scroll);
     }
     if (analysis && analysis.method) {
-      card.append(element("p", analysis.method === "mat" ? "Quantity measured with the marker mat." :
+      card.append(element("p", analysis.method === "mat" ? "Quantity estimated using the marker mat." :
         analysis.method === "plate" ? "Quantity estimated from the plate outline." : "Quantity estimated from typical servings.",
         "muted small"));
     }

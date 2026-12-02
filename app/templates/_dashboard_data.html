@@ -48,7 +48,8 @@
             <td class="num">{{ item.carbs_g if item.carbs_g is not none else '–' }}</td>
             <td class="num">{{ item.fat_g if item.fat_g is not none else '–' }}</td>
             <td class="num">{{ item.eaten_pct|pct }}</td>
-            <td>{% if item.quantity == 'mat' %}<span class="tag">measured (mat)</span>
+            <td>{% if item.quantity == 'scale' %}<span class="tag">measured (scale)</span>
+                {% elif item.quantity == 'mat' %}<span class="tag">estimated (mat)</span>
                 {% elif item.quantity == 'plate' %}<span class="tag">estimated (plate)</span>
                 {% elif item.quantity == 'serving' %}<span class="tag">typical serving</span>{% endif %}</td>
           </tr>

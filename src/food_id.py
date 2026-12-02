@@ -9,6 +9,7 @@ from PIL import Image
 MODEL = "google/siglip-base-patch16-224"
 PROMPT = "a photo of {}, a type of food."
 THRESHOLD = 0.85
+MIN_CROP_FALLBACK_SCORE = 0.5
 MAX_ITEMS = 6
 
 class FoodIdUnavailable(RuntimeError):
@@ -114,15 +115,19 @@ def identify(img, names, threshold=THRESHOLD, max_items=MAX_ITEMS) -> list[dict]
     image_scores = scores(crops(_image(img)), names)
     best = image_scores.max(axis=0)
     whole_top = int(image_scores[0].argmax())
+    crop_top = int(best.argmax())
+    fallback = whole_top
+    if image_scores[0, whole_top] < MIN_CROP_FALLBACK_SCORE <= best[crop_top]:
+        fallback = crop_top
     candidates = {i for i, score in enumerate(best) if score >= threshold}
-    candidates.add(whole_top)
+    candidates.add(fallback)
     ranked = sorted(candidates, key=lambda i: (-float(best[i]), i))
     if max_items <= 0:
         return []
     if len(ranked) > max_items:
         ranked = ranked[:max_items]
-        if whole_top not in ranked:
-            ranked[-1] = whole_top
+        if fallback not in ranked:
+            ranked[-1] = fallback
             ranked.sort(key=lambda i: (-float(best[i]), i))
     return [{"name": names[i], "score": round(float(best[i]), 3)} for i in ranked]
 

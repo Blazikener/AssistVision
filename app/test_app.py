@@ -35,6 +35,10 @@ def test_food_catalog_nutrition():
     assert nutrition(idli, 82) == {
         "grams": 80, "kcal": 116, "protein_g": 3.6, "carbs_g": 24.0, "fat_g": 0.4}
     assert nutrition(idli, 1)["grams"] == 5
+    dragon_fruit = next(food for food in foods if food["name"] == "dragon fruit")
+    assert dragon_fruit["g_per_cm2"] is None
+    assert nutrition(dragon_fruit, dragon_fruit["serving_g"]) == {
+        "grams": 100, "kcal": 58, "protein_g": 1.4, "carbs_g": 13.2, "fat_g": 0.4}
 
 
 def test_pages_render():
@@ -510,6 +514,64 @@ def test_capture_analysis_uses_typical_serving_when_clustering_fails():
             assert tuple(meal) == ("camera", 80, 0)
     finally:
         food_id.available, food_id.identify, plate_items.items_on_plate = originals
+
+
+def test_banana_screen_estimate_can_be_refreshed_and_weighed():
+    from unittest.mock import patch
+
+    import cv2
+    import numpy as np
+    import food_id
+    import plate_items
+
+    app, c = make(analyse="sync")
+    image = np.full((600, 800, 3), 45, np.uint8)
+    cv2.rectangle(image, (220, 100), (580, 520), (230, 230, 230), -1)
+    cv2.ellipse(image, (400, 310), (120, 32), 15, 0, 360, (40, 200, 230), -1)
+    ok, jpeg = cv2.imencode(".jpg", image)
+    assert ok
+    capture = {
+        "meal_id": "banana-screen", "phase": "served", "resident_id": "1",
+        "frames": [(BytesIO(jpeg.tobytes()), "banana.jpg")],
+    }
+    with patch.object(food_id, "available", return_value=True), \
+         patch.object(food_id, "identify", return_value=[{"name": "banana", "score": 0.96}]), \
+         patch.object(food_id, "classify_regions", return_value=["banana"]), \
+         patch.object(plate_items, "items_on_plate", return_value=[
+            {"x": 0, "y": 0, "area_cm2": 350, "method": "plate"}]), \
+         patch.object(plate_items, "view", return_value=(image, "plate")):
+        assert c.post("/capture/upload", data=capture).status_code == 201
+
+    with app.app_context():
+        before = app.db().execute("SELECT id, served_g FROM meals WHERE capture_id = 'banana-screen'").fetchone()
+        assert before["served_g"] == 525
+        app.db().execute("UPDATE meals SET left_g = 262.5 WHERE id = ?", (before["id"],))
+        app.db().execute("UPDATE meal_items SET eaten_pct = 50 WHERE meal_id = ?", (before["id"],))
+        app.db().commit()
+
+    detail = "/capture/m/banana-screen"
+    with patch.object(food_id, "available", return_value=True), \
+         patch.object(food_id, "identify", return_value=[{"name": "banana", "score": 0.96}]):
+        assert c.post(detail + "/analyse").status_code == 302
+    with app.app_context():
+        db = app.db()
+        meal = db.execute("SELECT id, served_g, left_g FROM meals WHERE capture_id = 'banana-screen'").fetchone()
+        item = db.execute("SELECT grams, kcal, quantity, eaten_pct FROM meal_items WHERE meal_id = ?",
+                          (meal["id"],)).fetchone()
+        analysis = db.execute("SELECT grams, method FROM analyses WHERE meal_id = 'banana-screen'").fetchone()
+        assert tuple(meal) == (before["id"], 120, 60)
+        assert tuple(item) == (120, 107, "serving", 50)
+        assert tuple(analysis) == (120, "serving")
+    assert b"typical serving" in c.get(detail).data
+
+    assert c.post(detail + "/unrecord").status_code == 302
+    assert c.post(detail + "/record", data={"items": "Banana", "served_g": "137", "left_g": "0"}).status_code == 302
+    assert c.post(detail + "/analyse").status_code == 302
+    with app.app_context():
+        item = app.db().execute("SELECT i.grams, i.kcal, i.quantity FROM meal_items i JOIN meals m ON m.id = i.meal_id "
+                                "WHERE m.capture_id = 'banana-screen'").fetchone()
+        assert tuple(item) == (137, 122, "scale")
+    assert b"137.0 g" in c.get(detail).data and b"measured (scale)" in c.get(detail).data
 
 
 def test_leftovers_uses_grams_weighted_intake():

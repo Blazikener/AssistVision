@@ -32,6 +32,19 @@ def test_identify_threshold_top1_sort_and_cap():
         food_id.scores = original
 
 
+def test_strong_crop_replaces_weak_full_frame_guess():
+    original = food_id.scores
+    try:
+        food_id.scores = lambda images, names: np.array([
+            [0.01, 0.001],
+            [0.013, 0.747],
+        ])
+        assert food_id.identify(Image.new("RGB", (12, 12)), ["apple", "dragon fruit"]) == [
+            {"name": "dragon fruit", "score": 0.747}]
+    finally:
+        food_id.scores = original
+
+
 def test_classify_regions_uses_best_name():
     original = food_id.scores
     try:
@@ -67,7 +80,8 @@ def test_real_model():
 
 
 if __name__ == "__main__":
-    tests = [test_crops_count, test_identify_threshold_top1_sort_and_cap, test_classify_regions_uses_best_name,
+    tests = [test_crops_count, test_identify_threshold_top1_sort_and_cap,
+             test_strong_crop_replaces_weak_full_frame_guess, test_classify_regions_uses_best_name,
              test_classify_regions_converts_bgr_to_rgb]
     if os.environ.get("FOOD_ID_REAL") == "1":
         tests.append(test_real_model)
