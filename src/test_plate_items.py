@@ -2,7 +2,7 @@
 import cv2
 import numpy as np
 
-from plate_items import ARUCO, MAT_MARKERS, items_eaten, items_on_plate, plate_eaten
+from plate_items import ARUCO, MAT_MARKERS, items_eaten, items_on_plate, plate_eaten, plate_view, top_down
 
 S, CX, CY = 2000.0, 600, 450  # px per m, plate centre in the image
 
@@ -84,6 +84,30 @@ def test_plate_outline_rejects_empty_image():
         assert str(e) == "no plate found"
         return
     raise AssertionError("expected ValueError")
+
+
+def test_rectangular_screen_does_not_set_plate_scale():
+    image = np.full((600, 800, 3), 45, np.uint8)
+    cv2.rectangle(image, (220, 100), (580, 520), (230, 230, 230), -1)
+    cv2.ellipse(image, (400, 310), (120, 32), 15, 0, 360, DAL, -1)
+    try:
+        plate_view(image)
+    except ValueError as error:
+        assert str(error) == "no plate found"
+        return
+    raise AssertionError("a fitted ellipse around a screen cannot set the scale")
+
+
+def test_wrong_marker_spacing_does_not_set_mat_scale():
+    image = np.full((600, 800), 255, np.uint8)
+    image[100:200, 420:520] = cv2.aruco.generateImageMarker(ARUCO, 0, 100)
+    image[100:200, 260:360] = cv2.aruco.generateImageMarker(ARUCO, 1, 100)
+    try:
+        top_down(image)
+    except ValueError as error:
+        assert str(error) == "marker layout does not match the mat"
+        return
+    raise AssertionError("unexpected marker spacing cannot set the scale")
 
 
 if __name__ == "__main__":

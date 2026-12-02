@@ -86,14 +86,16 @@ def csv_safe(value):
 
 def load_foods(path: str) -> list[dict]:
     with open(path, newline="", encoding="utf-8-sig") as f:
-        return [{"name": row["name"].strip(), **{
-            key: float(row[key]) for key in
-            ("serving_g", "g_per_cm2", "kcal_100g", "protein_100g", "carbs_100g", "fat_100g")}}
+        return [{"name": row["name"].strip(),
+                 "g_per_cm2": float(row["g_per_cm2"]) if row["g_per_cm2"].strip() else None,
+                 **{key: float(row[key]) for key in
+                    ("serving_g", "kcal_100g", "protein_100g", "carbs_100g", "fat_100g")}}
                 for row in csv.DictReader(f) if row.get("name", "").strip()]
 
 
-def nutrition(food: dict, grams: float) -> dict:
-    grams = max(5, int(math.floor(float(grams) / 5 + 0.5)) * 5)
+def nutrition(food: dict, grams: float, *, round_estimate: bool = True) -> dict:
+    if round_estimate:
+        grams = max(5, int(math.floor(float(grams) / 5 + 0.5)) * 5)
     scale = grams / 100
     return {"grams": grams, "kcal": round(food["kcal_100g"] * scale),
             "protein_g": round(food["protein_100g"] * scale, 1),
@@ -249,6 +251,13 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                          (r["id"], created, msg, ", ".join(who)))
         return alert
 
+    def insert_meal_items(meal_id, items):
+        db().executemany("INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct, grams, kcal, carbs_g, fat_g, quantity) "
+                         "VALUES (?,?,?,?,?,?,?,?,?)",
+                         ((meal_id, item["name"], item["protein_g"], item["eaten_pct"], item.get("grams"),
+                           item.get("kcal"), item.get("carbs_g"), item.get("fat_g"), item.get("quantity"))
+                          for item in items))
+
     def record_meal(rid, served_at, label, served_g, left_g, source, items=None, capture_id=None):
         r = resident(rid)
         before = low_intake_alert(meals_of(rid)[0], r["low_pct"], r["streak"])
@@ -257,11 +266,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         mid = db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source, capture_id) "
                            "VALUES (?,?,?,?,?,?,?)",
                            (rid, served_at, label, served_g, left_g, source, capture_id)).lastrowid
-        for it in items or []:
-            db().execute("INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct, grams, kcal, carbs_g, fat_g, quantity) "
-                         "VALUES (?,?,?,?,?,?,?,?,?)",
-                         (mid, it["name"], it["protein_g"], it["eaten_pct"], it.get("grams"), it.get("kcal"),
-                          it.get("carbs_g"), it.get("fat_g"), it.get("quantity")))
+        insert_meal_items(mid, items or [])
         p_alert = protein_gap_alert(protein_days(rid, served_at[:10]), r["weight_kg"])
         if p_alert and not p_before:
             who = [c["name"] for c in db().execute("SELECT name FROM contacts WHERE resident_id = ?", (rid,))]
@@ -825,7 +830,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 "carbs_g": round(sum(item["carbs_g"] for item in items), 1),
                 "fat_g": round(sum(item["fat_g"] for item in items), 1)}
 
-    def analyse_served(meal_id, image, foods, food_id, plate_items):
+    def analyse_served(meal_id, image, foods, food_id, plate_items, previous_items=None):
         catalog = {food["name"].casefold(): food for food in load_foods(app.config["FOODS"])}
         names = [food["name"] for food in foods]
         grouped, method = {}, "serving"
@@ -835,7 +840,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 assigned = food_id.classify_regions(item_regions(image, clusters, plate_items), names)
                 for cluster, name in zip(clusters, assigned):
                     key = name.casefold()
-                    grouped[key] = grouped.get(key, 0.0) + float(cluster["area_cm2"])
+                    if catalog[key]["g_per_cm2"] is not None:
+                        grouped[key] = grouped.get(key, 0.0) + float(cluster["area_cm2"])
                 if grouped:
                     method = clusters[0]["method"]
         except ValueError:
@@ -848,26 +854,46 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             items.append({"name": name.capitalize(), **values,
                           "quantity": method if name.casefold() in grouped else "serving", "eaten_pct": 100.0})
         totals = nutrition_totals(items)
-        save_analysis(meal_id, "done", foods=foods, items=items, method=method, eaten_pct=100.0,
-                      protein_g=totals["protein_g"], kcal=totals["kcal"], carbs_g=totals["carbs_g"],
-                      fat_g=totals["fat_g"], grams=totals["grams"])
+        label = ", ".join(name.capitalize() for name in names)
         served = db().execute("SELECT resident_id, label, created FROM captures "
                               "WHERE meal_id = ? AND phase = 'served'", (meal_id,)).fetchone()
-        if served:
+        meal = db().execute("SELECT * FROM meals WHERE capture_id = ?", (meal_id,)).fetchone()
+        eaten_pct = 100.0
+        if meal and meal["source"] == "camera" and previous_items:
+            recorded_items = db().execute("SELECT name, grams, quantity, eaten_pct FROM meal_items "
+                                          "WHERE meal_id = ? ORDER BY id", (meal["id"],)).fetchall()
+            fields = ("name", "grams", "quantity")
+            if [tuple(row[key] for key in fields) for row in recorded_items] == [
+                tuple(item.get(key) for key in fields) for item in previous_items
+            ]:
+                # Refresh linked estimates without discarding an existing intake measurement.
+                recorded_pct = meal_intake(meal["served_g"], meal["left_g"])["eaten_pct"]
+                shares = {row["name"].casefold(): row["eaten_pct"] for row in recorded_items}
+                for item in items:
+                    item["eaten_pct"] = shares.get(item["name"].casefold(), recorded_pct)
+                eaten_g = sum(item["grams"] * item["eaten_pct"] / 100 for item in items)
+                eaten_pct = 100 * eaten_g / totals["grams"]
+                db().execute("UPDATE meals SET label = ?, served_g = ?, left_g = ? WHERE id = ?",
+                             ((served and served["label"]) or label, totals["grams"],
+                              totals["grams"] - eaten_g, meal["id"]))
+                db().execute("DELETE FROM meal_items WHERE meal_id = ?", (meal["id"],))
+                insert_meal_items(meal["id"], items)
+        save_analysis(meal_id, "done", foods=foods, items=items, method=method, eaten_pct=eaten_pct,
+                      protein_g=totals["protein_g"], kcal=totals["kcal"], carbs_g=totals["carbs_g"],
+                      fat_g=totals["fat_g"], grams=totals["grams"])
+        if served and meal is None:
             rid = served["resident_id"] if served["resident_id"] is not None else profile_id()
             if served["resident_id"] is None:
                 db().execute("UPDATE captures SET resident_id = ? WHERE meal_id = ?", (rid, meal_id))
-            if db().execute("SELECT 1 FROM meals WHERE capture_id = ? LIMIT 1", (meal_id,)).fetchone() is None:
-                label = served["label"] or ", ".join(name.capitalize() for name in names)
-                try:
-                    record_meal(rid, served["created"][:16], label, totals["grams"], 0, "camera", items,
-                                capture_id=meal_id)
-                except sqlite3.IntegrityError:
-                    db().rollback()
+            try:
+                record_meal(rid, served["created"][:16], served["label"] or label, totals["grams"], 0, "camera",
+                            items, capture_id=meal_id)
+            except sqlite3.IntegrityError:
+                db().rollback()
 
     def analyse_leftovers(meal_id, served_image, cleared_image, food_id, plate_items):
         meal = db().execute("SELECT * FROM meals WHERE capture_id = ? ORDER BY id LIMIT 1", (meal_id,)).fetchone()
-        if meal is None:
+        if meal is None or meal["source"] == "scale":
             return
         item_rows = db().execute("SELECT * FROM meal_items WHERE meal_id = ? ORDER BY id", (meal["id"],)).fetchall()
         if not item_rows:
@@ -978,6 +1004,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     def reanalyse(meal_id):
         try:
             with analysis_lock(meal_id):
+                if db().execute("SELECT 1 FROM meals WHERE capture_id = ? AND source = 'scale'", (meal_id,)).fetchone():
+                    return
                 tools = analysis_tools()
                 if tools is None:
                     previous = analysis_data(meal_id)
@@ -985,8 +1013,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                   error=unavailable_message)
                     return
                 cv2, food_id, plate_items = tools
+                previous = analysis_data(meal_id) or {}
                 foods = identify_served(meal_id, cv2, food_id)
-                analyse_served(meal_id, centre_frame(cv2, meal_id, "served"), foods, food_id, plate_items)
+                analyse_served(meal_id, centre_frame(cv2, meal_id, "served"), foods, food_id, plate_items,
+                               previous_items=previous.get("items"))
                 if db().execute("SELECT 1 FROM captures WHERE meal_id = ? AND phase = 'cleared'",
                                 (meal_id,)).fetchone():
                     analyse_leftovers(meal_id, centre_frame(cv2, meal_id, "served"),
@@ -1107,7 +1137,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             for field in ("grams", "kcal", "protein_g", "carbs_g", "fat_g"):
                 values = [item[field] for item in meal["items"] if item[field] is not None]
                 meal[field] = sum(values) if values else None
-            if m["analysis"]:
+            if meal["source"] == "scale" and len(meal["items"]) == 1 and meal["items"][0]["quantity"] == "scale":
+                m["analysis"] = {**meal, "foods": [], "status": "done", "method": "scale"}
+            elif m["analysis"]:
                 for field in ("grams", "kcal", "protein_g", "carbs_g", "fat_g", "eaten_pct"):
                     if m["analysis"][field] is None:
                         m["analysis"][field] = meal[field]
@@ -1141,7 +1173,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         if scale:
             try:
                 served_g, left_g = float(served_text), float(left_text)
-                if served_g <= 0 or left_g < 0 or left_g > served_g:
+                if not (math.isfinite(served_g) and math.isfinite(left_g)
+                        and 0 < served_g and 0 <= left_g <= served_g):
                     return "", 400
             except ValueError:
                 return "", 400
@@ -1160,9 +1193,14 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         item_rows = []
         for name in names:
             food = catalog.get(name.casefold())
-            values = nutrition(food, food["serving_g"]) if food else {
-                "grams": 0, "kcal": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0}
-            item_rows.append({"name": name.capitalize(), **values, "eaten_pct": pct, "quantity": "serving"})
+            weighed_item = scale and len(names) == 1 and food is not None
+            if food:
+                grams = served_g if weighed_item else food["serving_g"]
+                values = nutrition(food, grams, round_estimate=not weighed_item)
+            else:
+                values = {"grams": 0, "kcal": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0}
+            item_rows.append({"name": name.capitalize(), **values, "eaten_pct": pct,
+                              "quantity": "scale" if weighed_item else "serving"})
         if not scale:
             served_g = sum(item["grams"] for item in item_rows) or 100.0
             left_g = served_g * (1 - pct / 100)

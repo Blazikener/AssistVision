@@ -30,16 +30,22 @@ SHRINK_EXP = 1.5     # a mound that shrinks evenly keeps V proportional to A^1.5
 def top_down(img: np.ndarray) -> np.ndarray:
     det = cv2.aruco.ArucoDetector(ARUCO, cv2.aruco.DetectorParameters())
     corners, ids, _ = det.detectMarkers(img)
-    src, dst = [], []
-    for c, i in zip(corners, [] if ids is None else ids.ravel()):
-        if int(i) in MAT_MARKERS:
-            src += list(c.reshape(4, 2))
-            dst += [((x + HALF) * PX_PER_M, (HALF - y) * PX_PER_M) for x, y in MAT_MARKERS[int(i)]]
-    if len(src) < 8:
+    detected = {int(i): c.reshape(4, 2) for c, i in zip(corners, [] if ids is None else ids.ravel())}
+    if not MAT_MARKERS.keys() <= detected.keys():
         raise ValueError("both mat markers must be in the photo")
-    H, _ = cv2.findHomography(np.float32(src), np.float32(dst))
+    src = np.concatenate([detected[i] for i in MAT_MARKERS])
+    dst = np.float32([((x + HALF) * PX_PER_M, (HALF - y) * PX_PER_M)
+                      for marker in MAT_MARKERS.values() for x, y in marker])
+    to_image, _ = cv2.findHomography(dst, src)
+    if to_image is None:
+        raise ValueError("could not fit the marker mat")
+    predicted = cv2.perspectiveTransform(dst[None], to_image)[0]
+    errors = np.linalg.norm(predicted - src, axis=1).reshape(-1, 4)
+    marker_sides = np.array([cv2.arcLength(detected[i], True) / 4 for i in MAT_MARKERS])
+    if np.any(errors.max(axis=1) > 0.10 * marker_sides):
+        raise ValueError("marker layout does not match the mat")
     n = int(2 * HALF * PX_PER_M)
-    return cv2.warpPerspective(img, H, (n, n))
+    return cv2.warpPerspective(img, to_image, (n, n), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
 
 
 def plate_view(img: np.ndarray) -> np.ndarray:
@@ -47,7 +53,7 @@ def plate_view(img: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 50, 150)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8))
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     h, w = img.shape[:2]
     candidates = []
     for contour in contours:
@@ -62,6 +68,12 @@ def plate_view(img: np.ndarray) -> np.ndarray:
         extent_y = np.sqrt((rx * np.sin(theta)) ** 2 + (ry * np.cos(theta)) ** 2)
         if (area < 0.08 * w * h or minor / major < 0.35 or
                 cx - extent_x < 0 or cy - extent_y < 0 or cx + extent_x >= w or cy + extent_y >= h):
+            continue
+        # A rectangle or a partial edge can fit a large ellipse without tracing a plate rim.
+        x, y = (contour.reshape(-1, 2) - [cx, cy]).T
+        radius = np.hypot((x * np.cos(theta) + y * np.sin(theta)) / rx,
+                          (-x * np.sin(theta) + y * np.cos(theta)) / ry)
+        if np.mean(np.abs(radius - 1) <= 0.10) < 0.85 or cv2.contourArea(contour) < 0.85 * area:
             continue
         candidates.append((area, (cx, cy, axis_w, axis_h, angle)))
     if not candidates:

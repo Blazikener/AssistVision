@@ -36,7 +36,8 @@ Stored in <code>{{ c.folder }}</code></p>
     {% elif m.analysis.status == 'error' or m.analysis.status == 'unavailable' %}<p class="muted">{{ m.analysis.error }}</p>
     {% elif m.analysis.status == 'done' %}<p class="muted">Analysis complete.</p>{% endif %}
     {% if m.analysis.method %}<p class="muted">
-      {{ 'Quantity measured with the marker mat' if m.analysis.method == 'mat' else
+      {{ 'Quantity measured with a scale' if m.analysis.method == 'scale' else
+         'Quantity estimated using the marker mat' if m.analysis.method == 'mat' else
          'Quantity estimated from the plate outline, no mat' if m.analysis.method == 'plate' else
          'Quantity estimated using a typical serving' }}
     </p>{% endif %}
@@ -50,7 +51,8 @@ Stored in <code>{{ c.folder }}</code></p>
           <td class="num">{{ item.carbs_g if item.carbs_g is not none else '–' }}{% if item.carbs_g is not none %} g{% endif %}</td>
           <td class="num">{{ item.fat_g if item.fat_g is not none else '–' }}{% if item.fat_g is not none %} g{% endif %}</td>
           <td class="num">{{ item.eaten_pct|pct }}</td>
-          <td>{% if item.quantity == 'mat' %}<span class="tag">measured (mat)</span>
+          <td>{% if item.quantity == 'scale' %}<span class="tag">measured (scale)</span>
+              {% elif item.quantity == 'mat' %}<span class="tag">estimated (mat)</span>
               {% elif item.quantity == 'plate' %}<span class="tag">estimated (plate)</span>
               {% elif item.quantity == 'serving' %}<span class="tag">typical serving</span>{% else %}<span class="muted">–</span>{% endif %}</td></tr>
       {% endfor %}
@@ -65,7 +67,9 @@ Stored in <code>{{ c.folder }}</code></p>
     {% endif %}
   {% else %}<p class="muted">Food analysis has not run yet.</p>{% endif %}
   <div class="row">
+    {% if not meal or meal.source != 'scale' %}
     <form method="post" action="{{ url_for('capture_analyse', meal_id=m.meal_id) }}"><button class="btn ghost">Analyse again</button></form>
+    {% endif %}
     {% if meal %}<form method="post" action="{{ url_for('capture_unrecord', meal_id=m.meal_id) }}"
       onsubmit='return confirm({{ ("Undo the meal record for " ~ m.meal_id ~ "?")|tojson }})'><button class="btn danger">Undo record</button></form>{% endif %}
   </div>

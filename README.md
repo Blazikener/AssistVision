@@ -125,6 +125,10 @@ per-100 g values in the editable, approximate `data/foods.csv` catalog. In a tes
 single-dish photos, 31 were correct top-1; thali and other multi-item photos are less
 reliable, and a carer can correct the result with **Undo record**.
 
+Foods with an empty `g_per_cm2` field use the catalog serving weight. Dragon
+fruit uses a 100 g reference portion and nutrient values for raw edible flesh
+from the [Brazilian Food Composition Table](https://tbca.net.br/base-dados-en/int_statistical_composition.php?cod_produto=BRC0225C).
+
 Prototype only: alerts are recorded, not sent; no clinical or user study has been run.
 E5 (`experiments/synth/run_suite.py --exp meal`, `analyze_meal.py`) measures eaten volume
 on 12 synthetic partly eaten plates.
