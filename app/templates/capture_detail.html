@@ -19,7 +19,7 @@
 Stored in <code>{{ c.folder }}</code></p>
 <div class="thumbs">{% for u in frames[ph] %}<a href="{{ u }}" target="_blank" rel="noopener"><img src="{{ u }}" alt="{{ ph }} frame {{ loop.index0 }}"></a>{% endfor %}</div>
 {% elif ph == 'cleared' %}
-<p class="muted">No leftovers photo. The served-photo entry is complete and recorded.</p>
+<p class="muted">No leftovers photo.</p>
 {% else %}<p class="muted">No served photo saved.</p>{% endif %}
 {% endfor %}
 
@@ -32,6 +32,25 @@ Stored in <code>{{ c.folder }}</code></p>
     {% endif %}
     {% if m.analysis.status == 'identifying' %}<p class="muted">Identifying food…</p>
     {% elif m.analysis.status == 'identified' %}<p class="muted">Calculating quantity and nutrition…</p>
+    {% elif m.analysis.status == 'confirmation_required' %}
+    <p>Confirm the food before saving nutrition. Choose a suggestion or another food in the catalog.</p>
+    {% if m.analysis.error %}<p class="muted">{{ m.analysis.error }}</p>{% endif %}
+    <form method="post" action="{{ url_for('capture_confirm_food', meal_id=m.meal_id) }}" class="form">
+      <label>Food
+        <select name="food" required>
+          <option value="">Choose a food</option>
+          <optgroup label="Suggestions">
+            {% for food in m.analysis.foods %}<option value="{{ food.name }}">{{ food.name|capitalize }}</option>{% endfor %}
+          </optgroup>
+          <optgroup label="Food catalog">
+            {% for food in confirmation_catalog|sort(attribute='name') %}
+              <option value="{{ food.name }}">{{ food.name|capitalize }}</option>
+            {% endfor %}
+          </optgroup>
+        </select>
+      </label>
+      <button class="btn">Confirm and save nutrition</button>
+    </form>
     {% elif m.analysis.status == 'analysing' %}<p class="muted">Updating intake from leftovers…</p>
     {% elif m.analysis.status == 'error' or m.analysis.status == 'unavailable' %}<p class="muted">{{ m.analysis.error }}</p>
     {% elif m.analysis.status == 'done' %}<p class="muted">Analysis complete.</p>{% endif %}
@@ -78,7 +97,7 @@ Stored in <code>{{ c.folder }}</code></p>
 {% if meal %}
 <p class="capture-detail-meal">Meal recorded for <a href="{{ url_for('dashboard', rid=meal.resident_id) }}">{{ meal.resident }}</a>
   · {{ meal.served_at|dshort }}, {{ meal.served_at|hm }} · {{ meal.served_g|round|int }} g served · {{ meal.eaten_pct|pct }} eaten.</p>
-{% elif m.served %}
+{% elif m.served and (not m.analysis or m.analysis.status != 'confirmation_required') %}
 {% set analysis = m.analysis %}
 {% set guessed_items = analysis['items']|map(attribute='name')|map('capitalize')|join(', ') if analysis and analysis['items'] else analysis.foods|map(attribute='name')|map('capitalize')|join(', ') if analysis and analysis.foods else m.label %}
 {% set guessed_label = m.label or (analysis.foods|map(attribute='name')|map('capitalize')|join(', ') if analysis and analysis.foods else '') %}

@@ -18,10 +18,12 @@ from test_glasses_client import JPEG, Fake, serve
 TODAY = date(2026, 10, 14)
 
 
-def make(glasses=None, seeded=True, analyse="off"):
+def make(glasses=None, seeded=True, analyse="off", recognizer="legacy"):
     d = tempfile.mkdtemp()
     app = create_app(os.path.join(d, "t.db"), today=TODAY, meals_root=os.path.join(d, "meals"), glasses=glasses)
     app.config["ANALYSE"] = analyse
+    if recognizer is not None:
+        app.config["FOOD_RECOGNIZER"] = recognizer
     if seeded:
         seed(app, TODAY)
     return app, app.test_client()
@@ -1000,6 +1002,48 @@ def test_capture_analysis_error_and_unavailable():
             assert status["error"] == "install requirements-food.txt to identify food"
     finally:
         (food_id.available, food_id.identify, plate_items.items_eaten, plate_items.plate_eaten) = originals
+
+
+def test_whole_image_confirmation_and_catalog_correction():
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import food_id
+
+    with patch.dict(os.environ, {"FOOD_RECOGNIZER": "whole"}):
+        app, c = make(analyse="sync", recognizer=None)
+    ok, jpeg = cv2.imencode(".jpg", np.zeros((120, 160, 3), np.uint8))
+    assert ok
+
+    def uncertain(views, names):
+        assert len(views) == 1 and len(names) == 61
+        scores = np.zeros((1, len(names)), dtype=np.float32)
+        scores[0, names.index("idli")] = .70
+        scores[0, names.index("dosa")] = .67
+        scores[0, names.index("poha")] = .6
+        return scores
+
+    with patch.object(food_id, "available", return_value=True), patch.object(food_id, "scores", side_effect=uncertain) as scoring:
+        assert c.post("/capture/upload", data={"meal_id": "confirm-test", "phase": "served",
+                      "frames": [(BytesIO(jpeg.tobytes()), "frame.jpg")]}).status_code == 201
+        entry = next(x for x in c.get("/api/captures").json if x["meal_id"] == "confirm-test")
+        assert entry["analysis"]["status"] == "confirmation_required"
+        assert [f["name"] for f in entry["analysis"]["foods"]] == ["idli", "dosa", "poha"]
+        detail = c.get("/capture/m/confirm-test").get_data(as_text=True)
+        assert "Confirm the food before saving nutrition" in detail and "Save entry" not in detail
+        with app.app_context():
+            assert app.db().execute("SELECT 1 FROM meals WHERE capture_id='confirm-test'").fetchone() is None
+        assert c.post("/capture/m/confirm-test/record", data={"items": "idli"}).status_code == 409
+        assert c.post("/capture/m/confirm-test/confirm-food", data={"food": "new food"}).status_code == 400
+        assert c.post("/capture/m/confirm-test/confirm-food", data={"food": "chapati"}).status_code == 302
+        assert c.post("/capture/m/confirm-test/confirm-food", data={"food": "idli"}).status_code == 409
+        assert scoring.call_count == 1
+        with app.app_context():
+            item = app.db().execute("SELECT i.* FROM meal_items i JOIN meals m ON i.meal_id=m.id "
+                                    "WHERE m.capture_id='confirm-test'").fetchone()
+            chapati = next(f for f in load_foods(app.config["FOODS"]) if f["name"] == "chapati")
+            assert item["name"] == "Chapati"
+            assert item["kcal"] == nutrition(chapati, item["grams"])["kcal"]
 
 
 def test_records_pages_render():
