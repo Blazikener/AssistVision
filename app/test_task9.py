@@ -48,11 +48,37 @@ class CaptureTests(TestCase):
         self.app.config.update(ANALYSE="sync", FOOD_RECOGNIZER="whole")
         self.c = self.app.test_client()
 
-    def upload(self, mid, phase="served", level=40, rid=1):
+    def upload(self, mid, phase="served", level=40, rid=1, label=""):
         payload = {"meal_id": mid, "phase": phase, "resident_id": str(rid),
+                   "label": label,
                    "frames": [(BytesIO(picture(level)), "food.jpg")]}
         with patch.object(food_id, "available", return_value=True), patch.object(food_id, "scores", side_effect=scores):
             self.assertEqual(self.c.post("/capture/upload", data=payload).status_code, 201)
+
+    def test_dashboard_shows_pending_photo_and_keeps_it_after_confirmation(self):
+        from json import loads
+        import re
+
+        self.upload("rice-sambar", label="Rice, Samber")
+        entry = self.c.get("/api/captures").json[0]
+        day = entry["served"]["created"][:10]
+        thumb = entry["served"]["thumb"]
+        dashboard_url = f"/r/1/data?day={day}"
+        page = self.c.get(dashboard_url).text
+        self.assertIn(thumb, page)
+        self.assertIn("Review capture", page)
+        self.assertEqual(self.c.get("/api/records").json["total"], 0)
+
+        detail = self.c.get("/capture/m/rice-sambar").text
+        rows = loads(re.search(r'id="initialFoods"[^>]*>(.*?)<', detail)[1])
+        self.assertEqual(rows, [{"id": "legacy:rice"}, {"id": "legacy:sambar"}])
+        form = MultiDict([("food_id", "legacy:rice"), ("food_id", "legacy:sambar"),
+                          ("grams", "120"), ("grams", "80")])
+        self.assertEqual(self.c.post("/capture/m/rice-sambar/manual", data=form).status_code, 200)
+        page = self.c.get(dashboard_url).text
+        self.assertEqual(page.count(thumb), 1)
+        self.assertNotIn("Review capture", page)
+        self.assertEqual(self.c.get("/api/records").json["total"], 1)
 
     def test_backup_before_task9_schema_change(self):
         with self.app.app_context():

@@ -67,6 +67,7 @@ def migrate_meal_items(db, path):
 def legacy_catalog(foods):
     return [{"id": "legacy:" + food["name"].casefold(), "name": food["name"].capitalize(),
              "serving_g": food["serving_g"], "reference_g": 100, "micronutrients": [],
+             "alias": "samber sambhar" if food["name"].casefold() == "sambar" else "",
              "nutrition_source": "AssistVision food catalog",
              **{key: food[column] for key, column in MACROS.items()}} for food in foods]
 

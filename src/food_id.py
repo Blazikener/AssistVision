@@ -38,9 +38,14 @@ def _load():
         with _lock:
             if _model is None:
                 from transformers import AutoModel, AutoProcessor
-                _processor = AutoProcessor.from_pretrained(MODEL)
-                _model = AutoModel.from_pretrained(MODEL)
-                _model.eval()
+                try:
+                    processor = AutoProcessor.from_pretrained(MODEL, local_files_only=True)
+                    model = AutoModel.from_pretrained(MODEL, local_files_only=True)
+                except OSError:
+                    processor = AutoProcessor.from_pretrained(MODEL)
+                    model = AutoModel.from_pretrained(MODEL)
+                model.eval()
+                _processor, _model = processor, model
     return _model, _processor
 
 

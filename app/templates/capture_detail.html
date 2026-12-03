@@ -70,7 +70,7 @@ Stored in <code>{{ c.folder }}</code></p>
     {% if m.analysis.status == 'identifying' %}<p class="muted">Identifying food…</p>
     {% elif m.analysis.status == 'identified' %}<p class="muted">Calculating quantity and nutrition…</p>
     {% elif m.analysis.status == 'confirmation_required' %}
-    <p>Confirm the food before saving nutrition. Choose a suggestion or search the catalog, then add any other foods you ate.</p>
+    <p>Confirm the food before saving nutrition. The recognizer ranks the whole photo. For mixed plates, search the catalog and add each food you ate.</p>
     {% if m.analysis.error %}<p class="muted">{{ m.analysis.error }}</p>{% endif %}
     {% elif m.analysis.status == 'analysing' %}<p class="muted">Updating intake from leftovers…</p>
     {% elif m.analysis.status == 'error' or m.analysis.status == 'unavailable' %}<p class="muted">{{ m.analysis.error }}</p>

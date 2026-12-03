@@ -14,8 +14,10 @@
     <td class="num">
       {% if m.analysis and m.analysis.status == 'identifying' %}<span class="muted">identifying…</span>
       {% elif m.analysis and m.analysis.status == 'analysing' %}<span class="muted">analysing…</span>
+      {% elif m.analysis and m.analysis.method == 'manual' %}<span class="muted">Recorded manually</span>
       {% elif m.analysis and m.analysis.status == 'done' %}{{ m.analysis.eaten_pct|pct }} eaten
       {% elif m.analysis and m.analysis.error %}<span class="muted">{{ m.analysis.error }}</span>
+      {% elif m.analysis and m.analysis.status == 'confirmation_required' %}<span class="muted">Review foods and quantities</span>
       {% elif m.analysis and m.analysis.status == 'identified' %}<span class="muted">Foods identified</span>
       {% endif %}
       <a href="{{ url_for('capture_detail', meal_id=m.meal_id) }}">View</a>

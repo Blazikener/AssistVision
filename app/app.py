@@ -586,7 +586,13 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             if value is not None:
                 return round(value) if field == "kcal" else round(value, 1)
 
-        captures = {capture["meal_id"]: capture for capture in capture_rows(rid)}
+        captures = {capture["meal_id"]: capture for capture in
+                    capture_rows(rid, include_unassigned=rid == profile_id())}
+        pending_captures = [
+            capture for capture in captures.values()
+            if (served := capture.get("served")) and served["created"][:10] == selected.isoformat()
+            and served["recorded_source"] is None and not served["served_empty"]
+        ]
 
         def meals_for(start_day, end_day):
             rows = db().execute(
@@ -652,6 +658,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     for key, label, unit in (("kcal", "Calories", "kcal"), ("protein_g", "Protein", "g"),
                                              ("carbs_g", "Carbs", "g"), ("fat_g", "Fat", "g"))]
         return {"day": selected.isoformat(), "meals": day_meals, "totals": totals_day, "progress": progress,
+                "pending_captures": pending_captures,
                 "week": week, "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
 
     @app.get("/r/<int:rid>/data")
@@ -873,11 +880,13 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         elif not {"served", "cleared"} <= phases:
             estimate = {"status": "waiting for leftovers"}
         else:
-            import cv2
-            from plate_items import review_pair
             try:
+                import cv2
+                from plate_items import review_pair
                 estimate = review_pair(centre_frame(cv2, meal_id, "served"), centre_frame(cv2, meal_id, "cleared"))
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, ImportError) as error:
+                estimate = {"status": "uncertain", "note": str(error)}
+            except cv2.error as error:
                 estimate = {"status": "uncertain", "note": str(error)}
         review_set(meal_id, estimate=estimate)
         db().commit()
@@ -1198,7 +1207,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             return
         start_analysis_thread(meal_id, reanalyse)
 
-    def capture_rows(rid=None):
+    def capture_rows(rid=None, *, include_unassigned=False):
         sync_captures()
         q = ("SELECT c.*, r.name AS resident, linked.served_g AS recorded_served_g, "
              "linked.left_g AS recorded_left_g, linked.source AS recorded_source, "
@@ -1206,12 +1215,16 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
              "a.foods AS analysis_foods, a.items AS analysis_items, a.method AS analysis_method, "
              "a.eaten_pct AS analysis_eaten_pct, a.protein_g AS analysis_protein_g, a.kcal AS analysis_kcal, "
              "a.carbs_g AS analysis_carbs_g, a.fat_g AS analysis_fat_g, a.grams AS analysis_grams, "
-             "a.error AS analysis_error, a.needs_confirmation, cr.estimate AS portion_review "
+             "a.error AS analysis_error, a.needs_confirmation, cr.estimate AS portion_review, cr.served_empty "
              "FROM captures c LEFT JOIN residents r ON r.id = c.resident_id "
              "LEFT JOIN meals linked ON linked.capture_id = c.meal_id "
              "LEFT JOIN analyses a ON a.meal_id = c.meal_id "
-             "LEFT JOIN capture_reviews cr ON cr.meal_id = c.meal_id"
-             + (" WHERE c.resident_id = ?" if rid else "") + " ORDER BY c.created DESC")
+             "LEFT JOIN capture_reviews cr ON cr.meal_id = c.meal_id")
+        if rid is not None:
+            q += " WHERE c.resident_id = ?"
+            if include_unassigned:
+                q += " OR (c.resident_id IS NULL AND linked.id IS NULL)"
+        q += " ORDER BY c.created DESC"
         meals = {}
         for c in db().execute(q, (rid,) if rid else ()):
             m = meals.setdefault(c["meal_id"], {"meal_id": c["meal_id"], "resident": None, "resident_id": None,
@@ -1241,14 +1254,17 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.get("/capture")
     def capture():
-        residents = db().execute("SELECT id, name FROM residents ORDER BY name").fetchall()
+        rid = request.args.get("resident_id", type=int)
+        if rid is not None:
+            resident(rid)
         target = request.args.get("leftovers_for", "")
         resumed = db().execute("SELECT meal_id, label FROM captures WHERE meal_id = ? AND phase = 'served'",
                                (target,)).fetchone() if target else None
         if target and resumed is None:
             abort(404)
-        return render_template("capture.html", today=now(), glasses=app.config["GLASSES"], residents=residents,
+        return render_template("capture.html", today=now(), glasses=app.config["GLASSES"], resident_id=rid,
                                burst_frames=13, burst_gap_ms=350, captures=capture_rows(), resumed=dict(resumed) if resumed else {},
+                               legacy_portion=app.config["LEGACY_PORTION"], analysis_enabled=app.config["ANALYSE"] != "off",
                                store=os.path.abspath(app.config["MEALS"]))
 
     @app.get("/capture/table")
@@ -1311,6 +1327,15 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                 "grams": round(item["grams"] * item["eaten_pct"] / 100, 3) if known else None, **part})
             if initial and label == ", ".join(item["name"] for item in initial):
                 label = ""
+        if capture and not meal and not initial and label:
+            named_foods = [name.strip().casefold() for name in label.split(",")]
+            exact = {}
+            for food in catalog:
+                if food["id"].startswith("legacy:"):
+                    for name in (food["name"].casefold(), *food["alias"].split()):
+                        exact[name] = food["id"]
+            if all(name in exact for name in named_foods):
+                initial = [{"id": food_id} for food_id in dict.fromkeys(exact[name] for name in named_foods)]
         return dict(capture=capture, initial=initial, label=label, suggestions=suggestions, review=review,
                     catalog=[{key: value for key, value in food.items() if key != "micronutrients"} for food in catalog])
 

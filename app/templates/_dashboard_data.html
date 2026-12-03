@@ -18,6 +18,22 @@
   {% if t.eaten_pct is not none %}<div><div class="big">{{ t.eaten_pct|pct }}</div><div class="muted">eaten</div></div>{% endif %}
 </div>
 <h2>Entries · {{ day_data.day|dlong }}</h2>
+{% for capture in day_data.pending_captures %}
+  <section class="panel">
+    <div class="row head">
+      <div class="row entry-head">
+        {% if capture.served.thumb %}<img class="capture-thumb" src="{{ capture.served.thumb }}" alt="Served meal">{% endif %}
+        <div>
+          <div class="entry-time">{{ capture.served.created|hm }}</div>
+          <div class="entry-title">{{ capture.label or 'Captured meal' }}</div>
+          <p class="muted small">{{ 'Identifying food…' if capture.analysis and capture.analysis.status == 'identifying'
+                                    else 'Photo saved. Confirm foods and quantities to log nutrition.' }}</p>
+        </div>
+      </div>
+      <a class="btn ghost" href="{{ url_for('capture_detail', meal_id=capture.meal_id) }}">Review capture</a>
+    </div>
+  </section>
+{% endfor %}
 {% if day_data.meals %}
   {% for m in day_data.meals %}
   <section class="panel">
@@ -73,7 +89,7 @@
   </section>
   {% endfor %}
 {% else %}<div class="empty"><p>No meals logged for this day yet.</p>
-  <a class="btn" href="{{ url_for('capture') }}">Capture &amp; analyse a meal</a></div>{% endif %}
+  {% if not day_data.pending_captures %}<a class="btn" href="{{ url_for('capture', resident_id=r.id) }}">Capture &amp; analyse a meal</a>{% endif %}</div>{% endif %}
 
 <h2>Last 7 days</h2>
 <div class="scroll"><table class="list">

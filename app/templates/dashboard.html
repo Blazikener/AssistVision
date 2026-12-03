@@ -4,7 +4,7 @@
 <div class="row head">
   <div><h1>{{ r.name }}</h1><p class="muted">{{ selected|dlong }}{% if r.age %} · {{ r.age }} years old{% endif %}</p></div>
   <div class="row">
-    <a class="btn" href="{{ url_for('capture') }}">Capture &amp; analyse</a>
+    <a class="btn" href="{{ url_for('capture', resident_id=r.id) }}">Capture &amp; analyse</a>
     <a class="btn" href="{{ url_for('manual_meal', rid=r.id, day=selected.isoformat()) }}">Add meal manually</a>
     <a class="btn ghost" href="{{ url_for('resident_edit', rid=r.id) }}">Profile &amp; goals</a>
     <a class="btn ghost" href="{{ url_for('resident_food_memory', rid=r.id) }}">Remembered foods</a>

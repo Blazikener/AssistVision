@@ -1167,6 +1167,9 @@ def test_manual_correction_updates_confident_capture_and_survives_reanalysis():
         assert c.post("/capture/m/correct/analyse").status_code == 302
         assert scoring.call_count == 1
         assert b"Foods and consumed weights entered manually" in c.get("/capture/m/correct").data
+        for url in ("/capture", "/capture/table"):
+            page = c.get(url)
+            assert page.status_code == 200 and b"Recorded manually" in page.data
         with app.app_context():
             d = app.db()
             assert d.execute("SELECT id, served_g, source FROM meals WHERE capture_id = 'correct'").fetchone()[:] == (
