@@ -86,7 +86,8 @@
     let status = "Identifying food…";
     if (analysis) {
       status = ({identifying: "Identifying food…", identified: "Calculating quantity and nutrition…",
-        analysing: "Analysing leftovers…", done: "Analysis complete", unavailable: "Food identification unavailable"})
+        analysing: "Analysing leftovers…", done: "Analysis complete", unavailable: "Food identification unavailable",
+        confirmation_required: "Food confirmation required. Open the entry to confirm or correct it."})
         [analysis.status] || analysis.status;
       if (analysis.error) status += ` — ${analysis.error}`;
     }
@@ -94,7 +95,7 @@
     if (analysis && analysis.foods && analysis.foods.length) {
       const pills = element("div", null, "foods");
       analysis.foods.forEach(food => pills.append(element("span",
-        `${food.name} ${Math.round((food.score || 0) * 100)}%`, "food")));
+        food.score == null ? food.name : `${food.name} ${Math.round(food.score * 100)}%`, "food")));
       card.append(pills);
     }
     if (analysis && analysis.items && analysis.items.length) {
@@ -148,8 +149,9 @@
         if (capture) {
           renderResult(capture);
           await refreshCaptures();
-          if (capture.analysis && ["done", "error", "unavailable"].includes(capture.analysis.status)) {
-            $("burstMsg").textContent = capture.analysis.status === "done" ? "Saved to the dashboard." : "Analysis finished with a problem; see below.";
+          if (capture.analysis && ["done", "error", "unavailable", "confirmation_required"].includes(capture.analysis.status)) {
+            $("burstMsg").textContent = capture.analysis.status === "done" ? "Saved to the dashboard." :
+              capture.analysis.status === "confirmation_required" ? "Open the entry to confirm the food." : "Analysis finished with a problem; see below.";
             return;
           }
         }

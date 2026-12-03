@@ -50,3 +50,4 @@ data/synth_glasses/**/*.exr
 data/synth_glasses/**/*.log
 data/synth_glasses/*.log
 data/meals/
+/data/khana_local/

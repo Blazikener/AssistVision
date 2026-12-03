@@ -112,6 +112,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     app.config["GLASSES"] = glasses or os.environ.get("GLASSES_HOST", "assistvision-glasses.local")
     app.config["FOODS"] = os.environ.get("FOODS_CSV", os.path.join(ROOT, "data", "foods.csv"))
     app.config["ANALYSE"] = os.environ.get("ANALYSE", "thread")
+    app.config["FOOD_RECOGNIZER"] = os.environ.get("FOOD_RECOGNIZER", "whole")
+    if app.config["FOOD_RECOGNIZER"] not in {"whole", "legacy"}:
+        raise ValueError("FOOD_RECOGNIZER must be whole or legacy")
 
     def db():
         if "db" not in g:
@@ -132,7 +135,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                   ("meal_items", "carbs_g REAL"), ("meal_items", "fat_g REAL"),
                                   ("meal_items", "quantity TEXT"),
                                   ("analyses", "kcal REAL"), ("analyses", "carbs_g REAL"),
-                                  ("analyses", "fat_g REAL"), ("analyses", "grams REAL")):
+                                  ("analyses", "fat_g REAL"), ("analyses", "grams REAL"),
+                                  ("analyses", "needs_confirmation INTEGER NOT NULL DEFAULT 0")):
                 try:
                     g.db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
                 except sqlite3.OperationalError:
@@ -766,18 +770,20 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         return result
 
     def save_analysis(meal_id, status, foods=None, items=None, method=None, eaten_pct=None, protein_g=None,
-                      error=None, kcal=None, carbs_g=None, fat_g=None, grams=None):
+                      error=None, kcal=None, carbs_g=None, fat_g=None, grams=None, needs_confirmation=False):
         db().execute("INSERT INTO analyses (meal_id, updated, status, foods, items, method, eaten_pct, protein_g, "
-                     "error, kcal, carbs_g, fat_g, grams) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(meal_id) DO UPDATE SET "
+                     "error, kcal, carbs_g, fat_g, grams, needs_confirmation) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(meal_id) DO UPDATE SET "
                      "updated=excluded.updated, status=excluded.status, foods=excluded.foods, items=excluded.items, "
                      "method=excluded.method, eaten_pct=excluded.eaten_pct, protein_g=excluded.protein_g, "
-                     "error=excluded.error, kcal=COALESCE(excluded.kcal, analyses.kcal), "
+                     "error=excluded.error, needs_confirmation=excluded.needs_confirmation, "
+                     "kcal=COALESCE(excluded.kcal, analyses.kcal), "
                      "carbs_g=COALESCE(excluded.carbs_g, analyses.carbs_g), "
                      "fat_g=COALESCE(excluded.fat_g, analyses.fat_g), grams=COALESCE(excluded.grams, analyses.grams)",
                      (meal_id, datetime.now().isoformat(timespec="seconds"), status,
                       json.dumps(foods, ensure_ascii=False) if foods is not None else None,
                       json.dumps(items, ensure_ascii=False) if items is not None else None,
-                      method, eaten_pct, protein_g, error, kcal, carbs_g, fat_g, grams))
+                      method, eaten_pct, protein_g, error, kcal, carbs_g, fat_g, grams, needs_confirmation))
         db().commit()
 
     def analysis_tools():
@@ -802,17 +808,24 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         return image
 
     def identify_served(meal_id, cv2, food_id):
-        save_analysis(meal_id, "identifying")
+        previous = analysis_data(meal_id) or {}
+        save_analysis(meal_id, "identifying", needs_confirmation=bool(previous.get("needs_confirmation")),
+                      foods=previous.get("foods"), items=previous.get("items"))
         image = centre_frame(cv2, meal_id, "served")
         catalog = load_foods(app.config["FOODS"])
         names = [food["name"] for food in catalog]
         if not names:
             raise ValueError("food list is empty")
-        foods = food_id.identify(image, names)
+        if app.config["FOOD_RECOGNIZER"] == "legacy":
+            foods, review = food_id.identify(image, names), False
+        else:
+            from food_recognition import identify_whole
+            foods, review = identify_whole(image, names)
         if not foods:
             raise ValueError("no food identified")
-        save_analysis(meal_id, "identified", foods=foods)
-        return foods
+        save_analysis(meal_id, "identified", foods=foods, needs_confirmation=review,
+                      items=previous.get("items") if review else None)
+        return (None if review else foods), image
 
     def item_regions(image, clusters, plate_items):
         plate_view, _method = plate_items.view(image)
@@ -961,18 +974,21 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     def analyse_locked(meal_id, phase, force=False):
         tools = analysis_tools()
         if tools is None:
-            previous = analysis_data(meal_id)
-            save_analysis(meal_id, "unavailable", foods=previous.get("foods") if previous else None,
-                          error=unavailable_message)
+            previous = analysis_data(meal_id) or {}
+            save_analysis(meal_id, "unavailable", foods=previous.get("foods"), items=previous.get("items"),
+                          error=unavailable_message, needs_confirmation=bool(previous.get("needs_confirmation")))
             return
         cv2, food_id, plate_items = tools
         if phase == "served":
             current = analysis_data(meal_id)
             if not force and current and current["status"] == "done":
                 return
-            foods = identify_served(meal_id, cv2, food_id)
-            analyse_served(meal_id, centre_frame(cv2, meal_id, "served"), foods, food_id, plate_items)
+            foods, image = identify_served(meal_id, cv2, food_id)
+            if foods:
+                analyse_served(meal_id, image, foods, food_id, plate_items)
         elif phase == "cleared":
+            if (analysis_data(meal_id) or {}).get("needs_confirmation"):
+                return
             if db().execute("SELECT 1 FROM meals WHERE capture_id = ?", (meal_id,)).fetchone() is None:
                 return
             analyse_leftovers(meal_id, centre_frame(cv2, meal_id, "served"),
@@ -988,7 +1004,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                       kcal=previous.get("kcal") if previous else None,
                       carbs_g=previous.get("carbs_g") if previous else None,
                       fat_g=previous.get("fat_g") if previous else None,
-                      grams=previous.get("grams") if previous else None)
+                      grams=previous.get("grams") if previous else None,
+                      needs_confirmation=bool(previous and previous["needs_confirmation"]))
 
     def analyse(meal_id, phase):
         try:
@@ -1008,14 +1025,16 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     return
                 tools = analysis_tools()
                 if tools is None:
-                    previous = analysis_data(meal_id)
-                    save_analysis(meal_id, "unavailable", foods=previous.get("foods") if previous else None,
-                                  error=unavailable_message)
+                    previous = analysis_data(meal_id) or {}
+                    save_analysis(meal_id, "unavailable", foods=previous.get("foods"), items=previous.get("items"),
+                                  error=unavailable_message, needs_confirmation=bool(previous.get("needs_confirmation")))
                     return
                 cv2, food_id, plate_items = tools
                 previous = analysis_data(meal_id) or {}
-                foods = identify_served(meal_id, cv2, food_id)
-                analyse_served(meal_id, centre_frame(cv2, meal_id, "served"), foods, food_id, plate_items,
+                foods, image = identify_served(meal_id, cv2, food_id)
+                if not foods:
+                    return
+                analyse_served(meal_id, image, foods, food_id, plate_items,
                                previous_items=previous.get("items"))
                 if db().execute("SELECT 1 FROM captures WHERE meal_id = ? AND phase = 'cleared'",
                                 (meal_id,)).fetchone():
@@ -1079,7 +1098,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
              "a.foods AS analysis_foods, a.items AS analysis_items, a.method AS analysis_method, "
              "a.eaten_pct AS analysis_eaten_pct, a.protein_g AS analysis_protein_g, a.kcal AS analysis_kcal, "
              "a.carbs_g AS analysis_carbs_g, a.fat_g AS analysis_fat_g, a.grams AS analysis_grams, "
-             "a.error AS analysis_error "
+             "a.error AS analysis_error, a.needs_confirmation "
              "FROM captures c LEFT JOIN residents r ON r.id = c.resident_id "
              "LEFT JOIN meals linked ON linked.capture_id = c.meal_id "
              "LEFT JOIN analyses a ON a.meal_id = c.meal_id"
@@ -1094,7 +1113,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             if c["recorded_served_g"] is not None:
                 m["recorded"] = meal_intake(c["recorded_served_g"], c["recorded_left_g"]).get("eaten_pct")
             if c["analysis_status"] is not None:
-                m["analysis"] = {"updated": c["analysis_updated"], "status": c["analysis_status"],
+                m["analysis"] = {"updated": c["analysis_updated"],
+                                 "status": "confirmation_required" if c["needs_confirmation"] else c["analysis_status"],
                                  "foods": json.loads(c["analysis_foods"]) if c["analysis_foods"] else [],
                                  "items": json.loads(c["analysis_items"]) if c["analysis_items"] else [],
                                  "method": c["analysis_method"], "eaten_pct": c["analysis_eaten_pct"],
@@ -1144,12 +1164,45 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                     if m["analysis"][field] is None:
                         m["analysis"][field] = meal[field]
         residents = db().execute("SELECT id, name FROM residents ORDER BY name").fetchall()
-        return render_template("capture_detail.html", today=now(), m=m, frames=frames, meal=meal, residents=residents)
+        review = m["analysis"] and m["analysis"]["status"] == "confirmation_required"
+        foods = load_foods(app.config["FOODS"]) if review else []
+        return render_template("capture_detail.html", today=now(), m=m, frames=frames, meal=meal,
+                               residents=residents, confirmation_catalog=foods)
+
+    @app.post("/capture/m/<meal_id>/confirm-food")
+    def capture_confirm_food(meal_id):
+        if not MEAL_ID.fullmatch(meal_id):
+            abort(404)
+        catalog = {food["name"].casefold(): food["name"] for food in load_foods(app.config["FOODS"])}
+        name = catalog.get(request.form.get("food", "").strip().casefold())
+        if name is None:
+            abort(400, "Choose a food from the catalog.")
+        with analysis_lock(meal_id):
+            current = analysis_data(meal_id)
+            if not current or not current["needs_confirmation"]:
+                abort(409, "This capture is not awaiting confirmation.")
+            tools = analysis_tools()
+            if tools is None:
+                abort(503, unavailable_message)
+            cv2, food_id, plate_items = tools
+            image = centre_frame(cv2, meal_id, "served")
+            analyse_served(meal_id, image, [{"name": name, "score": None}], food_id, plate_items,
+                           previous_items=current["items"])
+            if db().execute("SELECT 1 FROM captures WHERE meal_id = ? AND phase = 'cleared'",
+                            (meal_id,)).fetchone():
+                try:
+                    analyse_leftovers(meal_id, image, centre_frame(cv2, meal_id, "cleared"), food_id, plate_items)
+                except Exception as error:
+                    app.logger.exception("Leftovers analysis failed for confirmed capture %s", meal_id)
+                    save_analysis_error(meal_id, error)
+        return redirect(url_for("capture_detail", meal_id=meal_id))
 
     @app.post("/capture/m/<meal_id>/record")
     def capture_record(meal_id):
         if not MEAL_ID.match(meal_id):
             abort(404)
+        if (analysis_data(meal_id) or {}).get("needs_confirmation"):
+            abort(409, "Confirm the food before recording this capture.")
         bursts = {row["phase"]: row for row in db().execute(
             "SELECT * FROM captures WHERE meal_id = ? AND phase IN ('served', 'cleared')", (meal_id,))}
         if "served" not in bursts:

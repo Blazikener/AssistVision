@@ -14,6 +14,23 @@ the dashboard creates a default profile if one does not exist. Pass `--seed`
 to create one fictional demo resident with 14 days of sample meals. App data
 lives in `app/care.db` and `data/meals/`; open the Records page at `/records`.
 
+To restart an existing Windows setup from PowerShell, run this from the
+repository root:
+
+```powershell
+& .\.venv\Scripts\python.exe app\app.py
+```
+
+Flask and SigLIP run in the same Python environment. If the Capture page
+reports a missing SentencePiece library, stop Flask, install the food
+requirements into the environment above, then restart:
+
+```powershell
+& .\.venv\Scripts\python.exe -m pip install -r requirements-food.txt
+```
+
+Open the saved capture and select **Analyse again** to retry it.
+
 **Results so far (no physical-rig numbers yet).** Synthetic = Blender scenes with exact
 mesh volume; Nutrition5k = volume relative to RealSense sensor depth (not true food volume).
 
