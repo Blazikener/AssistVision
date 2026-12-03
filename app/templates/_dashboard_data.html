@@ -3,16 +3,18 @@
   {% for p in day_data.progress %}
   <div class="goal goal-{{ p.key }}">
     <div class="goal-label">{{ p.label }}</div>
-    <div class="goal-value"><span class="big">{{ p.value|round|int if p.key == 'kcal' else p.value }}</span>
+    <div class="goal-value"><span class="big">{{ p.value if p.value is not none else '–' }}</span>
       <span class="muted">/ {{ p.goal|round|int }} {{ p.unit }}</span></div>
+    {% if p.value is not none %}
     <div class="bar" role="progressbar" aria-label="{{ p.label }}" aria-valuenow="{{ p.pct }}" aria-valuemin="0" aria-valuemax="100"><span style="width:{{ p.pct }}%"></span></div>
     <div class="muted small-note">{% if p.value >= p.goal %}Goal reached{% else %}{{ (p.goal - p.value)|round|int }} {{ p.unit }} to go{% endif %}</div>
+    {% else %}<div class="muted small-note">Nutrition incomplete</div>{% endif %}
   </div>
   {% endfor %}
 </div>
 <div class="tiles">
   <div><div class="big">{{ t.entries }}</div><div class="muted">meals logged</div></div>
-  <div><div class="big">{{ t.grams|round|int }} g</div><div class="muted">food served</div></div>
+  <div><div class="big">{{ t.grams|round|int }} g</div><div class="muted">food logged</div></div>
   {% if t.eaten_pct is not none %}<div><div class="big">{{ t.eaten_pct|pct }}</div><div class="muted">eaten</div></div>{% endif %}
 </div>
 <h2>Entries · {{ day_data.day|dlong }}</h2>
@@ -41,14 +43,15 @@
         {% if m['items'] %}
           {% for item in m['items'] %}
           <tr>
-            <td>{{ item.name }}</td>
-            <td class="num">{{ item.grams|round|int if item.grams is not none else '–' }}{% if item.grams is not none %} g{% endif %}</td>
+            <td>{{ item.name }}{% include "_item_nutrition_details.html" %}</td>
+            <td class="num">{{ '%g'|format(item.grams) if item.grams is not none else '–' }}{% if item.grams is not none %} g{% endif %}</td>
             <td class="num">{{ item.kcal|round|int if item.kcal is not none else '–' }}</td>
             <td class="num">{{ item.protein_g if item.protein_g is not none else '–' }}</td>
             <td class="num">{{ item.carbs_g if item.carbs_g is not none else '–' }}</td>
             <td class="num">{{ item.fat_g if item.fat_g is not none else '–' }}</td>
             <td class="num">{{ item.eaten_pct|pct }}</td>
-            <td>{% if item.quantity == 'scale' %}<span class="tag">measured (scale)</span>
+            <td>{% if item.quantity in ('manual', 'weighed difference', 'image estimate') %}<span class="tag">{{ item.quantity }}</span>
+                {% elif item.quantity == 'scale' %}<span class="tag">measured (scale)</span>
                 {% elif item.quantity == 'mat' %}<span class="tag">estimated (mat)</span>
                 {% elif item.quantity == 'plate' %}<span class="tag">estimated (plate)</span>
                 {% elif item.quantity == 'serving' %}<span class="tag">typical serving</span>{% endif %}</td>
@@ -58,7 +61,7 @@
           <tr><td>{{ m.label or 'Meal' }}</td><td class="num">{{ m.served_g|round|int }} g</td>
             <td colspan="4" class="muted">Nutrition not available</td><td class="num">{{ m.eaten_pct|pct }}</td><td></td></tr>
         {% endif %}
-          <tr class="total"><th>Entry total</th><th class="num">{{ m.total_grams|round|int }} g</th>
+          <tr class="total"><th>Entry total{% set item = m %}{% include "_item_nutrition_details.html" %}</th><th class="num">{{ '%g'|format(m.total_grams) }} g</th>
             <th class="num">{{ m.kcal|round|int if m.kcal is not none else '–' }}</th>
             <th class="num">{{ m.protein_g if m.protein_g is not none else '–' }}</th>
             <th class="num">{{ m.carbs_g if m.carbs_g is not none else '–' }}</th>

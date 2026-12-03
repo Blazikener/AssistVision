@@ -1,0 +1,216 @@
+(() => {
+  const $ = id => document.getElementById(id);
+  const foods = new Map(JSON.parse($("mealCatalog").textContent).map(food => [food.id, food]));
+  const list = $("mealItems");
+  const form = $("mealForm");
+  const previewUrl = form.dataset.preview;
+  const suggested = JSON.parse($("suggestedFoods").textContent)
+    .map(name => foods.get("legacy:" + name.toLowerCase())).filter(Boolean);
+  const personal = JSON.parse($("personalFoods").textContent).map(id => foods.get(id)).filter(Boolean);
+  const estimate = form.elements.use_image_portion;
+  const remember = form.elements.remember_food;
+  const fields = {kcal: "kcal", protein_g: "g protein", carbs_g: "g carbs", fat_g: "g fat"};
+  const format = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
+  const microFormat = new Intl.NumberFormat(undefined, {maximumSignificantDigits: 4});
+  const nutrients = values => Object.entries(fields).map(([key, unit]) =>
+    (values[key] == null ? "—" : format.format(values[key])) + " " + unit).join(" · ");
+
+  let previewTimer;
+  let previewVersion = 0;
+  function showMicronutrients(details, values) {
+    details.hidden = !values.length;
+    details.querySelector("ul").replaceChildren(...values.map(({name, value, unit}) => {
+      const line = document.createElement("li");
+      line.textContent = name + " " + (value == null ? "—" : microFormat.format(value) + " " + unit);
+      return line;
+    }));
+  }
+
+  function previewMicronutrients(items) {
+    if (!previewUrl) return;
+    const version = ++previewVersion;
+    clearTimeout(previewTimer);
+    const total = $("mealMicros");
+    const valid = items.filter(item => item.grams != null);
+    total.hidden = true;
+    for (const item of items) item.row.querySelector(".food-micros").hidden = true;
+    if (!valid.length || items.length > 100) return;
+    previewTimer = setTimeout(async () => {
+      const body = new FormData();
+      for (const item of valid) {
+        body.append("food_id", item.foodId);
+        body.append("grams", item.grams);
+      }
+      try {
+        const response = await fetch(previewUrl, {method: "POST", body});
+        if (!response.ok) return;
+        const result = await response.json();
+        if (version !== previewVersion) return;
+        valid.forEach((item, index) => showMicronutrients(item.row.querySelector(".food-micros"), result.items[index]));
+        if (valid.length === items.length) showMicronutrients(total, result.total);
+      } catch (_) {
+        // Keep the preview hidden if the local request fails.
+      }
+    }, 180);
+  }
+
+  function recalculate() {
+    for (const checkbox of [estimate, remember].filter(Boolean)) {
+      checkbox.disabled = list.children.length !== 1;
+      if (checkbox.disabled) checkbox.checked = false;
+    }
+    const items = Array.from(list.children, row => {
+      const selected = foods.get(row.querySelector(".food-choice").value);
+      const rawWeight = row.querySelector("[name=grams]").valueAsNumber;
+      const served = row.querySelector("[name=served_weight]")?.valueAsNumber ?? NaN;
+      const left = row.querySelector("[name=remaining_weight]")?.valueAsNumber ?? NaN;
+      let weight = rawWeight;
+      let description = "";
+      if (estimate?.checked && served >= 0 && !Number.isFinite(left) && !Number.isFinite(weight)) {
+        weight = Math.round(served * (1 - Number(estimate.dataset.remaining) / 100) * 1000) / 1000;
+        description = "Estimated consumed ";
+      } else if (!Number.isFinite(weight) && served >= left && left >= 0) {
+        weight = served - left;
+        description = "Consumed from measured weights ";
+      }
+      const grams = selected && weight >= (previewUrl ? 0 : .001) ? weight : null;
+      const values = Object.fromEntries(Object.keys(fields).map(key => [key,
+        grams == null || selected[key] == null ? null : selected[key] * grams / selected.reference_g]));
+      row.querySelector(".food-nutrition").textContent = grams == null ? "" :
+        (description ? description + format.format(grams) + " g · " : "") + nutrients(values);
+      row.querySelector(".food-source").textContent = selected?.nutrition_source || "";
+      row.querySelector(".remove-food").disabled = list.children.length === 1;
+      return {row, foodId: selected?.id, grams, ...values};
+    });
+    const sum = key => items.every(item => item[key] != null)
+      ? items.reduce((value, item) => value + item[key], 0) : null;
+    const grams = sum("grams");
+    $("mealTotal").textContent = "Meal total · " + (grams == null ? "—" : format.format(grams)) + " g · " +
+      nutrients(Object.fromEntries(Object.keys(fields).map(key => [key, sum(key)])));
+    previewMicronutrients(items);
+  }
+
+  function addRow(initial = {}, focus = false) {
+    const row = $("foodRow").content.firstElementChild.cloneNode(true);
+    const query = row.querySelector(".food-query");
+    const choice = row.querySelector(".food-choice");
+    const grams = row.querySelector("[name=grams]");
+    const served = row.querySelector("[name=served_weight]");
+    const remaining = row.querySelector("[name=remaining_weight]");
+    let selected = initial.id || "";
+    const existing = foods.get(selected);
+    grams.value = initial.grams ?? (previewUrl ? "" : existing?.serving_g ?? "");
+    if (served) served.value = initial.served_g ?? "";
+    if (remaining) remaining.value = initial.remaining_g ?? "";
+    if (!existing && initial.name) query.value = initial.name;
+
+    function filter() {
+      const term = query.value.trim().toLowerCase();
+      const matchesTerm = food => food.name.toLowerCase().includes(term) || (food.alias || "").toLowerCase().includes(term);
+      const alternatives = suggested.filter(matchesTerm);
+      const personalized = personal.filter(food => matchesTerm(food) && !alternatives.includes(food));
+      const highlighted = [...alternatives, ...personalized];
+      const matches = [...foods.values()].filter(food => matchesTerm(food) && !highlighted.includes(food)).slice(0, 40);
+      const current = foods.get(selected);
+      if (current && !matches.includes(current) && !highlighted.includes(current)) matches.unshift(current);
+      choice.replaceChildren(new Option(matches.length || highlighted.length ? "Choose a food" : "No matches", ""));
+      for (const [label, groupFoods] of [["Recognition suggestions", alternatives], ["Personalized suggestions", personalized]]) {
+        if (!groupFoods.length) continue;
+        const group = document.createElement("optgroup");
+        group.label = label;
+        for (const food of groupFoods) group.append(new Option(food.name, food.id));
+        choice.append(group);
+      }
+      for (const food of matches) {
+        const origin = food.id.startsWith("indb:") ? " · INDB" : food.id.startsWith("custom:") ? " · Custom" : "";
+        choice.add(new Option(food.name + origin, food.id));
+      }
+      choice.value = current ? selected : "";
+    }
+    query.addEventListener("input", filter);
+    query.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        choice.focus();
+      }
+    });
+    choice.addEventListener("change", () => {
+      if (previewUrl && selected && choice.value !== selected) {
+        for (const input of [grams, served, remaining]) input.value = "";
+      }
+      selected = choice.value;
+      recalculate();
+    });
+    for (const input of [grams, served, remaining].filter(Boolean)) input.addEventListener("input", recalculate);
+    row.querySelector(".remove-food").addEventListener("click", () => {
+      row.remove();
+      recalculate();
+      $("addFood").focus();
+    });
+    filter();
+    list.append(row);
+    recalculate();
+    if (focus) query.focus();
+    return row;
+  }
+
+  const initial = JSON.parse($("initialFoods").textContent);
+  if (initial.length) initial.forEach(item => addRow(item));
+  else addRow();
+  $("addFood").onclick = () => addRow({}, true);
+  estimate?.addEventListener("change", recalculate);
+
+  const dialog = $("customDialog");
+  const custom = $("customForm");
+  $("openCustom").onclick = () => {
+    $("customError").textContent = "";
+    dialog.showModal();
+  };
+  $("cancelCustom").onclick = () => dialog.close();
+  $("addMicro").onclick = () => {
+    const row = $("microRow").content.firstElementChild.cloneNode(true);
+    row.querySelector("button").onclick = () => row.remove();
+    $("microRows").append(row);
+    row.querySelector("input").focus();
+  };
+
+  async function submit(form, url, alert, submitter) {
+    const body = submitter ? new FormData(form, submitter) : new FormData(form);
+    const buttons = [...form.querySelectorAll("button[type=submit]")];
+    buttons.forEach(button => button.disabled = true);
+    alert.textContent = "";
+    try {
+      const response = await fetch(url, {method: "POST", body});
+      if (!response.headers.get("content-type")?.includes("application/json")) {
+        throw new Error("Could not save this entry. Check the inputs and try again.");
+      }
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error);
+      return result;
+    } catch (error) {
+      alert.textContent = error.message;
+    } finally {
+      buttons.forEach(button => button.disabled = false);
+    }
+  }
+
+  custom.onsubmit = async event => {
+    event.preventDefault();
+    const food = await submit(custom, custom.action, $("customError"));
+    if (!food) return;
+    foods.set(food.id, food);
+    const empty = [...list.children].find(row => !row.querySelector(".food-choice").value);
+    const row = addRow({id: food.id});
+    if (empty) empty.replaceWith(row);
+    recalculate();
+    custom.reset();
+    $("microRows").replaceChildren();
+    dialog.close();
+    row.querySelector("[name=grams]").focus();
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const result = await submit(form, form.action, $("mealError"), event.submitter);
+    if (result) location.assign(result.location);
+  };
+})();

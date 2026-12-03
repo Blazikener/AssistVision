@@ -17,6 +17,8 @@ captures/
 sparse/
 dense/
 *.db
+*.pre-task7-*.bak
+*.pre-task9-*.bak
 *.ply
 *.bin
 
@@ -51,3 +53,4 @@ data/synth_glasses/**/*.log
 data/synth_glasses/*.log
 data/meals/
 /data/khana_local/
+/data/nutrition_database.csv

@@ -137,7 +137,7 @@ def protein_gap_alert(days: list[dict], weight_kg: float | None, g_per_kg: float
         return None
     target = g_per_kg * weight_kg
     tail = sorted(days, key=lambda d: d["day"])[-streak:]
-    if len(tail) < streak or any(d["protein_g"] >= target for d in tail):
+    if len(tail) < streak or any(d["protein_g"] is None or d["protein_g"] >= target for d in tail):
         return None
     left = most_left([i for d in tail for i in d["items"]])
     if left and left["mean_eaten_pct"] >= LEFT_PCT:

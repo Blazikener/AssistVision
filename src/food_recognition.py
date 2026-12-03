@@ -7,10 +7,11 @@ MIN_SCORE = 0.10
 MIN_MARGIN = 0.05
 
 
-def identify_whole(image, names):
+def identify_whole(image, names, *, on_embedding=None):
     if not names:
         raise ValueError("food list is empty")
-    scores = food_id.scores([food_id._image(image)], names)[0]
+    options = {"on_embedding": on_embedding} if on_embedding is not None else {}
+    scores = food_id.scores([food_id._image(image)], names, **options)[0]
     ranked = np.argsort(-scores, kind="stable")
     first = ranked[0]
     margin = float(scores[first] - scores[ranked[1]]) if len(ranked) > 1 else float(scores[first])

@@ -3,7 +3,8 @@
 {% block body %}
 <a class="back" href="{{ url_for('home') }}">← Dashboard</a>
 <h1>Capture a meal</h1>
-<p class="lead">Capture once when the food is served. Food, quantity and nutrition are analysed automatically; a leftovers photo is optional.</p>
+<p class="lead">Capture the served meal, then review its foods and consumed quantities. You can add leftovers photos to compare portions.</p>
+{% if resumed %}<p>Adding leftovers for <a href="{{ url_for('capture_detail', meal_id=resumed.meal_id) }}">{{ resumed.label or resumed.meal_id }}</a>.</p>{% endif %}
 <div class="tabs">
   <button class="tab on" data-src="glasses">Camera glasses</button>
   <button class="tab" data-src="webcam">This computer's camera</button>
@@ -32,6 +33,8 @@
     <button class="btn capture-action hidden" id="captureWebcam" type="button">Capture &amp; analyse</button>
     <p class="muted small" id="burstMsg"></p>
     <button class="btn ghost hidden" id="leftovers" type="button">Add leftovers photo (optional)</button>
+    <label>Upload JPEG photos <input id="photoFiles" type="file" accept="image/jpeg" multiple></label>
+    <button class="btn ghost" id="uploadPhotos" type="button">Upload {{ 'leftovers' if resumed else 'served' }} photos</button>
   </section>
 </div>
 <section class="panel hidden" id="analysisCard" aria-live="polite"></section>
@@ -45,7 +48,10 @@
   const FRAMES = {{ burst_frames }}, GAP_MS = {{ burst_gap_ms }};
   const $ = id => document.getElementById(id);
   const img = $("glassesFeed"), video = $("webcamFeed"), msg = $("feedMsg");
-  let src = "glasses", stream = null, polling = false, busy = false, activeMealId = "", activeLabel = "";
+  const resumed = {{ resumed|tojson }};
+  let src = "glasses", stream = null, polling = false, busy = false;
+  let activeMealId = resumed.meal_id || "", activeLabel = resumed.label || "";
+  if (activeMealId) $("leftovers").classList.remove("hidden");
   let latestId = "";
 
   const say = (text, err) => { msg.textContent = text || ""; msg.classList.toggle("err", !!err); };
@@ -139,7 +145,7 @@
     $("captures").innerHTML = await (await fetch("{{ url_for('capture_table') }}")).text();
   }
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  async function pollResult(mealId) {
+  async function pollResult(mealId, phase) {
     const until = Date.now() + 90000;
     while (Date.now() < until) {
       try {
@@ -149,6 +155,11 @@
         if (capture) {
           renderResult(capture);
           await refreshCaptures();
+          if (phase === "cleared" && capture.portion_review?.status &&
+              capture.portion_review.status !== "waiting for leftovers") {
+            $("burstMsg").textContent = "Open the entry to review leftovers and confirm consumed quantities.";
+            return;
+          }
           if (capture.analysis && ["done", "error", "unavailable", "confirmation_required"].includes(capture.analysis.status)) {
             $("burstMsg").textContent = capture.analysis.status === "done" ? "Saved to the dashboard." :
               capture.analysis.status === "confirmation_required" ? "Open the entry to confirm the food." : "Analysis finished with a problem; see below.";
@@ -226,7 +237,7 @@
     canvas.getContext("2d").drawImage(video, 0, 0);
     canvas.toBlob(resolve, "image/jpeg", 0.95);
   });
-  async function capture(phase) {
+  async function capture(phase, files) {
     if (busy) return;
     if (phase === "served") {
       activeMealId = newMealId();
@@ -236,12 +247,17 @@
     }
     if (!activeMealId) return;
     const mealId = activeMealId, label = activeLabel, output = $("burstMsg");
-    const button = src === "glasses" ? $("captureGlasses") : $("captureWebcam");
+    const button = files ? $("uploadPhotos") : src === "glasses" ? $("captureGlasses") : $("captureWebcam");
     button.disabled = busy = true;
     $("thumbs").replaceChildren();
     try {
       let response;
-      if (src === "glasses") {
+      if (files) {
+        const form = new FormData();
+        form.append("meal_id", mealId); form.append("phase", phase); form.append("label", label);
+        for (const file of files) form.append("frames", file);
+        response = await fetch("{{ url_for('capture_upload') }}", {method: "POST", body: form});
+      } else if (src === "glasses") {
         output.textContent = phase === "served" ? "Capturing served food… turn slowly across the plate." :
           "Capturing leftovers… turn slowly across the plate.";
         response = await fetch("{{ url_for('glasses_burst') }}", {method: "POST",
@@ -261,13 +277,13 @@
       }
       const result = await response.json();
       if (!response.ok) throw new Error(result.error);
-      output.textContent = phase === "served" ? "Saved. Identifying food and calculating nutrition…" :
-        "Saved. Updating the existing entry from leftovers…";
+      output.textContent = phase === "served" ? "Photos saved. Identifying food…" :
+        "Leftovers saved. Open the entry to review the portion estimate.";
       $("thumbs").innerHTML = (result.frames || []).map(url => `<img src="${url}" alt="Captured frame">`).join("");
       await refreshCaptures();
       renderResult({meal_id: mealId, label, served: {thumb: (result.frames || [])[Math.floor((result.frames || []).length / 2)]},
         analysis: {status: phase === "served" ? "identifying" : "analysing"}});
-      pollResult(mealId);
+      pollResult(mealId, phase);
     } catch (error) {
       output.textContent = "Capture failed: " + error.message;
     } finally {
@@ -277,6 +293,11 @@
   $("captureGlasses").onclick = () => capture("served");
   $("captureWebcam").onclick = () => capture("served");
   $("leftovers").onclick = () => capture("cleared");
+  $("uploadPhotos").onclick = () => {
+    const files = $("photoFiles").files;
+    if (files.length) capture(resumed.meal_id ? "cleared" : "served", files);
+    else $("burstMsg").textContent = "Choose at least one JPEG photo.";
+  };
   setSource("glasses");
 })();
 </script>

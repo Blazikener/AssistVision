@@ -6,6 +6,7 @@ import tempfile
 import csv
 import sqlite3
 import threading
+from pathlib import Path
 from io import BytesIO, StringIO
 from datetime import date
 
@@ -22,6 +23,7 @@ def make(glasses=None, seeded=True, analyse="off", recognizer="legacy"):
     d = tempfile.mkdtemp()
     app = create_app(os.path.join(d, "t.db"), today=TODAY, meals_root=os.path.join(d, "meals"), glasses=glasses)
     app.config["ANALYSE"] = analyse
+    app.config["LEGACY_PORTION"] = recognizer == "legacy"
     if recognizer is not None:
         app.config["FOOD_RECOGNIZER"] = recognizer
     if seeded:
@@ -295,7 +297,7 @@ def test_capture_to_meal_recording():
         assert actual_items == [
             ("Rice", 150, 195, 4.1, "serving", 60),
             ("Dal", 150, 174, 10.5, "serving", 60),
-            ("Unknown", 0, 0, 0, "serving", 60)], actual_items
+        ("Unknown", None, None, None, "serving", 60)], actual_items
         try:
             app.db().execute("INSERT INTO meals (resident_id, served_at, label, served_g, left_g, source, capture_id) "
                              "VALUES (1, '2026-10-14T12:00', 'duplicate', 100, 50, 'camera', 'record-flow')")
@@ -826,6 +828,14 @@ INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (3, 'Idli', 
     idli = next(f for f in load_foods(app.config["FOODS"]) if f["name"].lower() == "idli")
     with app.app_context():
         rows = app.db().execute("SELECT name, grams, kcal, carbs_g, fat_g, protein_g FROM meal_items ORDER BY id").fetchall()
+    backup, = Path(d).glob("old.db.pre-task7-*.bak")
+    original = sqlite3.connect(backup)
+    try:
+        assert original.execute("SELECT count(*), sum(protein_g) FROM meal_items").fetchone() == (4, 13)
+        assert original.execute("SELECT count(*) FROM meals").fetchone()[0] == 3
+        assert "grams" not in [column[1] for column in original.execute("PRAGMA table_info(meal_items)")]
+    finally:
+        original.close()
     assert rows[0]["grams"] == 200 and rows[0]["kcal"] == nutrition(idli, 200)["kcal"] and rows[0]["carbs_g"] is not None
     assert rows[0]["protein_g"] == 4
     typical = sum(f["serving_g"] for f in load_foods(app.config["FOODS"])) / len(load_foods(app.config["FOODS"]))
@@ -1035,7 +1045,13 @@ def test_whole_image_confirmation_and_catalog_correction():
             assert app.db().execute("SELECT 1 FROM meals WHERE capture_id='confirm-test'").fetchone() is None
         assert c.post("/capture/m/confirm-test/record", data={"items": "idli"}).status_code == 409
         assert c.post("/capture/m/confirm-test/confirm-food", data={"food": "new food"}).status_code == 400
-        assert c.post("/capture/m/confirm-test/confirm-food", data={"food": "chapati"}).status_code == 302
+        custom = c.post("/api/custom-foods", data={"name": "Family idli", "serving_g": "60"}).json
+        manual = c.post("/capture/m/confirm-test/confirm-food", data={"food": custom["id"]})
+        assert manual.status_code == 302 and "/manual?food=" in manual.location
+        assert custom["id"].encode() in c.get(manual.location).data
+        legacy_choice = c.post("/capture/m/confirm-test/confirm-food", data={"food": "chapati"})
+        assert legacy_choice.status_code == 302 and "/manual?food=" in legacy_choice.location
+        assert c.post("/capture/m/confirm-test/manual", data={"food_id": "legacy:chapati", "grams": "40"}).status_code == 200
         assert c.post("/capture/m/confirm-test/confirm-food", data={"food": "idli"}).status_code == 409
         assert scoring.call_count == 1
         with app.app_context():
@@ -1043,13 +1059,211 @@ def test_whole_image_confirmation_and_catalog_correction():
                                     "WHERE m.capture_id='confirm-test'").fetchone()
             chapati = next(f for f in load_foods(app.config["FOODS"]) if f["name"] == "chapati")
             assert item["name"] == "Chapati"
-            assert item["kcal"] == nutrition(chapati, item["grams"])["kcal"]
+            assert item["kcal"] == round(chapati["kcal_100g"] * .4, 6)
 
 
 def test_records_pages_render():
     _app, c = make()
     for url in ("/records", "/records/data", "/records?resident=1&q=dal&page=2"):
         assert c.get(url).status_code == 200, url
+
+
+def test_manual_meal_catalog_custom_food_photos_and_restart():
+    import json
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    from werkzeug.datastructures import MultiDict
+    from meal_catalog import INDB_MACROS, INDB_MICROS
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        with (root / "indb.csv").open("w", newline="", encoding="utf-8") as f:
+            fields = ["food_code", "food_name", "normalized_food_name", *INDB_MACROS.values(), *INDB_MICROS]
+            writer = csv.DictWriter(f, fields)
+            writer.writeheader()
+            writer.writerow({"food_code": "TEST01", "food_name": "Fixture puttu",
+                             "normalized_food_name": "fixture_puttu", "energy_kcal": 80,
+                             "protein_g": 4, "carb_g": 18, "fat_g": 0, "iron_mg": 2})
+        with (
+            patch.dict(os.environ, {"INDB_CSV": str(root / "indb.csv"), "ANALYSE": "off"}),
+            patch("socket.create_connection", side_effect=AssertionError("offline")),
+        ):
+            app = create_app(root / "care.db", today=TODAY, meals_root=root / "meals")
+            c = app.test_client()
+            assert c.get("/").status_code == 302
+            assert b"Add meal manually" in c.get("/r/1").data
+            url = "/r/1/meals/new"
+            assert b"legacy:idli" in c.get(url).data and b"indb:TEST01" in c.get(url).data
+            invalid = {"served_at": "2026-10-14T11:10", "food_id": "indb:TEST01", "grams": "-1"}
+            assert c.post(url, data=invalid).status_code == 400
+            manual = {"served_at": "2026-10-14T11:11", "food_id": "legacy:idli", "grams": "80.25"}
+            assert c.post(url, data=manual).json["location"].endswith("day=2026-10-14")
+            custom = {"name": "Home stew", "serving_g": "50", "kcal": "40", "fat_g": "0",
+                      "micro_name": "Iron", "micro_unit": "µg", "micro_value": "500", "nutrition_source": "Package"}
+            supplied = c.post("/api/custom-foods", data=custom)
+            assert supplied.status_code == 201 and supplied.json["protein_g"] is None
+            assert c.post("/api/custom-foods", data=dict(custom, name="HOME STEW")).status_code == 409
+            assert supplied.json["id"].encode() in c.get(url).data
+
+            image = np.zeros((8, 8, 3), np.uint8)
+            jpeg = cv2.imencode(".jpg", image)[1].tobytes()
+            png = cv2.imencode(".png", image)[1].tobytes()
+            submission = MultiDict([("served_at", "2026-10-14T11:12"), ("food_id", "indb:TEST01"),
+                                    ("food_id", supplied.json["id"]), ("grams", "150"), ("grams", "25"),
+                                    ("photos", (BytesIO(jpeg), "served.jpg")), ("photos", (BytesIO(png), "other.png"))])
+            assert c.post(url, data=submission).status_code == 200
+
+            restarted = create_app(root / "care.db", today=TODAY, meals_root=root / "meals")
+            c = restarted.test_client()
+            with restarted.app_context():
+                d = restarted.db()
+                meals = d.execute("SELECT * FROM meals ORDER BY id").fetchall()
+                assert len(meals) == 2 and not meals[0]["capture_id"] and meals[1]["served_g"] == 175
+                rows = d.execute("SELECT * FROM meal_items WHERE meal_id = ? ORDER BY id", (meals[1]["id"],)).fetchall()
+                assert [(row["kcal"], row["protein_g"], row["fat_g"]) for row in rows] == [(120, 6, 0), (20, None, 0)]
+                assert json.loads(rows[1]["micronutrients"])[0]["value"] == 250
+                assert rows[1]["nutrition_source"] == "Package"
+                capture_id = meals[1]["capture_id"]
+            detail = c.get(f"/capture/m/{capture_id}").data
+            assert b"140" in detail and b"3.25 mg" in detail and b"Home stew" in detail
+            for frame in ("frame_00.jpg", "frame_01.jpg"):
+                assert c.get(f"/capture/meals/{capture_id}/served/{frame}").data.startswith(b"\xff\xd8")
+            assert supplied.json["id"].encode() in c.get(url).data
+
+
+def test_manual_correction_updates_confident_capture_and_survives_reanalysis():
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import food_id
+    from werkzeug.datastructures import MultiDict
+
+    app, c = make(analyse="sync", recognizer="whole")
+    jpeg = cv2.imencode(".jpg", np.zeros((120, 160, 3), np.uint8))[1].tobytes()
+
+    def confident(views, names):
+        assert len(views) == 1 and len(names) == 61
+        scores = np.zeros((1, len(names)), dtype=np.float32)
+        scores[0, names.index("idli")] = .95
+        return scores
+
+    with patch.object(food_id, "available", return_value=True), patch.object(food_id, "scores", side_effect=confident) as scoring:
+        for mid in ("correct", "failed"):
+            if mid == "failed":
+                app.config["ANALYSE"] = "off"
+            assert c.post("/capture/upload", data={"meal_id": mid, "phase": "served",
+                          "frames": [(BytesIO(jpeg), "frame.jpg")]}).status_code == 201
+        assert c.post("/capture/m/correct/manual", data={"food_id": "legacy:idli", "grams": "80"}).status_code == 200
+        with app.app_context():
+            original = app.db().execute("SELECT id FROM meals WHERE capture_id = 'correct'").fetchone()["id"]
+        assert b"Edit foods and quantities" in c.get("/capture/m/correct").data
+        for mid in ("correct", "failed"):
+            path = f"/capture/m/{mid}/manual"
+            data = MultiDict([("served_at", "2026-10-14T11:12"), ("food_id", "legacy:dosa"), ("grams", "75.5"),
+                              ("food_id", "legacy:idli"), ("grams", "35")])
+            assert c.post(path, data=data).status_code == 200
+        app.config["ANALYSE"] = "sync"
+        assert c.post("/capture/m/correct/analyse").status_code == 302
+        assert scoring.call_count == 1
+        assert b"Foods and consumed weights entered manually" in c.get("/capture/m/correct").data
+        with app.app_context():
+            d = app.db()
+            assert d.execute("SELECT id, served_g, source FROM meals WHERE capture_id = 'correct'").fetchone()[:] == (
+                original, 110.5, "manual")
+            items = d.execute("SELECT name, grams FROM meal_items WHERE meal_id = ? ORDER BY id", (original,)).fetchall()
+            assert [item[:] for item in items] == [("Dosa", 75.5), ("Idli", 35)]
+
+
+def test_inline_capture_confirmation_replaces_food_items_and_preserves_capture_metadata():
+    import json
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import food_id
+    from meal_catalog import INDB_MACROS, INDB_MICROS
+    from werkzeug.datastructures import MultiDict
+
+    with tempfile.TemporaryDirectory() as folder, patch("socket.create_connection", side_effect=AssertionError("offline")):
+        root = Path(folder)
+        with (root / "indb.csv").open("w", newline="", encoding="utf-8") as f:
+            fields = ["food_code", "food_name", "normalized_food_name", *INDB_MACROS.values(), *INDB_MICROS]
+            writer = csv.DictWriter(f, fields)
+            writer.writeheader()
+            writer.writerow({"food_code": "TEST-PUTTU", "food_name": "Fixture puttu", "normalized_food_name": "puttu",
+                             "energy_kcal": 80, "protein_g": 4, "carb_g": 18, "fat_g": 0, "iron_mg": 2})
+        app = create_app(root / "care.db", today=TODAY, meals_root=root / "photos")
+        app.config.update(INDB=str(root / "indb.csv"), ANALYSE="sync", FOOD_RECOGNIZER="whole")
+        c = app.test_client()
+        assert c.get("/").status_code == 302
+        assert b"Add meal manually" in c.get("/r/1").data
+        custom = c.post("/api/custom-foods", data={"name": "Family stew", "serving_g": "50", "kcal": "20",
+                        "micro_name": "Iron", "micro_unit": "µg", "micro_value": "500"}).json
+
+        photos = [cv2.imencode(".jpg", np.full((32, 40, 3), level, np.uint8))[1].tobytes() for level in (0, 15, 55)]
+
+        def uncertain(views, names):
+            assert len(views) == 1 and len(names) == 61
+            scores = np.zeros((1, len(names)), dtype=np.float32)
+            for name, score in (("idli", .70), ("dosa", .67), ("poha", .60)):
+                scores[0, names.index(name)] = score
+            return scores
+
+        with patch.object(food_id, "available", return_value=True), patch.object(food_id, "scores", side_effect=uncertain):
+            for meal_id in ("three-foods", "one-food"):
+                for phase, frames in (("served", photos[:2]), ("cleared", photos[2:])):
+                    upload = {"meal_id": meal_id, "phase": phase, "resident_id": "1",
+                              "frames": [(BytesIO(frame), "food.jpg") for frame in frames]}
+                    assert c.post("/capture/upload", data=upload).status_code == 201
+
+        def portions(*pairs):
+            return MultiDict([("food_id", food) for food, _ in pairs] + [("grams", grams) for _, grams in pairs])
+
+        detail = c.get("/capture/m/three-foods").text
+        assert "Alternative recognition suggestions for the same food" in detail
+        assert "Add another food item" in detail and "Confirm and save meal nutrition" in detail
+        assert 'id="initialFoods" type="application/json">[]' in detail
+        assert json.loads(re.search(r'id="suggestedFoods"[^>]*>(.*?)<', detail)[1]) == ["idli", "dosa", "poha"]
+        with app.app_context():
+            d = app.db()
+            captures = [tuple(row) for row in d.execute(
+                "SELECT id, phase, resident_id, created FROM captures WHERE meal_id='three-foods' ORDER BY id")]
+            assert d.execute("SELECT count(*) FROM meals").fetchone()[0] == 0
+
+        url = "/capture/m/three-foods/manual"
+        assert c.post(url, data=portions(("indb:TEST-PUTTU", ""), ("legacy:banana", "60"))).status_code == 400
+        preview = c.post("/api/meals/micronutrient-preview", data=portions(
+            ("indb:TEST-PUTTU", "125"), (custom["id"], "25"))).json
+        item_iron = next(nutrient["value"] for nutrient in preview["items"][0] if nutrient["name"] == "Iron")
+        total_iron = next(nutrient["value"] for nutrient in preview["total"] if nutrient["name"] == "Iron")
+        assert (item_iron, total_iron) == (2.5, 2.75)
+        assert c.post("/capture/m/one-food/manual", data=portions(("legacy:idli", "80"))).status_code == 200
+        original = portions(("indb:TEST-PUTTU", "125"), ("legacy:banana", "60"), (custom["id"], "25"))
+        assert c.post(url, data=original).json["location"] == "/capture/m/three-foods"
+        with app.app_context():
+            d = app.db()
+            meal = d.execute("SELECT * FROM meals WHERE capture_id='three-foods'").fetchone()
+            mid = meal["id"]
+            assert (meal["resident_id"], meal["served_at"], meal["served_g"]) == (1, captures[0][3], 210)
+            rows = d.execute("SELECT grams, kcal, protein_g FROM meal_items WHERE meal_id=? ORDER BY id", (mid,)).fetchall()
+            assert [tuple(row) for row in rows] == [(125, 100, 5), (60, 53.4, .66), (25, 10, None)]
+
+        edited = portions(("indb:TEST-PUTTU", "100"), ("legacy:banana", "50"))
+        edited.add("served_at", "2020-01-01T00:00")
+        for _ in range(2):
+            assert c.post(url, data=edited).status_code == 200
+        with app.app_context():
+            d = app.db()
+            row = d.execute("SELECT id, resident_id, served_at, served_g FROM meals WHERE capture_id='three-foods'").fetchone()
+            assert tuple(row) == (mid, 1, captures[0][3], 150)
+            assert d.execute("SELECT count(*) FROM meals").fetchone()[0] == 2
+            assert d.execute("SELECT sum(kcal), count(*) FROM meal_items WHERE meal_id=?", (mid,)).fetchone()[:] == (124.5, 2)
+            assert [tuple(row) for row in d.execute(
+                "SELECT id, phase, resident_id, created FROM captures WHERE meal_id='three-foods' ORDER BY id")] == captures
+        for index, (phase, frame) in enumerate(zip(("served", "served", "cleared"), photos)):
+            assert c.get(f"/capture/meals/three-foods/{phase}/frame_{index if phase == 'served' else 0:02}.jpg").data == frame
+        detail = c.get("/capture/m/three-foods").text
+        assert "Alternative recognition suggestions" in detail and "Edit foods and quantities" in detail
 
 
 if __name__ == "__main__":

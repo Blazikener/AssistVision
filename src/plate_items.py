@@ -205,3 +205,33 @@ def plate_eaten(served: np.ndarray, cleared: np.ndarray) -> dict:
     frac = min(a_c / a_s, 1.0)
     return {"method": served_method, "served_cm2": a_s / 100.0, "left_cm2": a_c / 100.0,
             "eaten_area_pct": 100.0 * (1 - frac), "eaten_pct": 100.0 * (1 - frac ** SHRINK_EXP)}
+
+
+def review_pair(served: np.ndarray, cleared: np.ndarray) -> dict:
+    """Conservative whole-plate comparison for review, using the existing mound heuristic."""
+    try:
+        # Both frames need the same coordinate system. Use the rim for both if either mat is missing.
+        try:
+            before, after = top_down(served), top_down(cleared)
+            method = "mat"
+        except ValueError:
+            before, after = plate_view(served), plate_view(cleared)
+            method = "plate"
+        masks = [food_mask(image)[0] for image in (before, after)]
+        a_s, a_c = (mask.sum() for mask in masks)
+        if a_s < 500 or a_c < 100:
+            raise ValueError("Very little food is visible. Review the photos and confirm any empty plate.")
+        if a_c > a_s:
+            raise ValueError("More food area is visible after eating. Check for extra servings or a changed view.")
+        # The normalized rim should be largely visible. Large color/texture variation there suggests
+        # occlusion, shadows, plate movement on the mat, or poor localization.
+        ring = (_radius(before.shape[0]) > RIM[0]) & (_radius(before.shape[0]) < RIM[1])
+        for image in (before, after):
+            rim = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)[ring].astype(np.float32)
+            if np.mean(np.linalg.norm(rim - np.median(rim, axis=0), axis=1) > 24) > .22:
+                raise ValueError("The plate rim is obscured or lighting is uneven.")
+        ratio = float(a_c / a_s)
+        return {"status": "estimated", "method": method, "area_remaining_pct": round(100 * ratio, 1),
+                "remaining_pct": round(100 * ratio ** SHRINK_EXP, 1)}
+    except (ValueError, cv2.error) as error:
+        return {"status": "uncertain", "note": str(error)}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from threading import Lock
+import hashlib
 
 import numpy as np
 from PIL import Image
@@ -79,17 +80,32 @@ def _text_embeddings(names):
         return _text_cache[key]
 
 
-def scores(images: list[Image.Image], names) -> np.ndarray:
+def image_embeddings(images):
+    model, processor = _load()
+    import torch
+    inputs = processor(images=[image if isinstance(image, Image.Image) else _image(image) for image in images],
+                       return_tensors="pt")
+    with torch.no_grad():
+        return torch.nn.functional.normalize(_pooled(model.get_image_features(**inputs)), dim=-1)
+
+
+def embedding_key():
+    model, processor = _load()
+    config = processor.image_processor.to_json_string()
+    revision = getattr(model.config, "_commit_hash", None) or "local"
+    return f"{MODEL}@{revision}:rgb-whole:{hashlib.sha256(config.encode()).hexdigest()}"
+
+
+def scores(images: list[Image.Image], names, *, on_embedding=None) -> np.ndarray:
     names = tuple(names)
     if not images or not names:
         return np.empty((len(images), len(names)), dtype=np.float32)
-    images = [image if isinstance(image, Image.Image) else _image(image) for image in images]
-    model, processor = _load()
+    model, _ = _load()
     import torch
-    inputs = processor(images=images, return_tensors="pt")
     with torch.no_grad():
-        image_features = _pooled(model.get_image_features(**inputs))
-        image_features = torch.nn.functional.normalize(image_features, dim=-1)
+        image_features = image_embeddings(images)
+        if on_embedding is not None:
+            on_embedding(image_features[0].cpu().numpy(), embedding_key())
         text_features = _text_embeddings(names)
         logits = image_features @ text_features.T
         if getattr(model, "logit_scale", None) is not None:
