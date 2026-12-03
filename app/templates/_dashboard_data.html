@@ -17,24 +17,8 @@
   <div><div class="big">{{ t.grams|round|int }} g</div><div class="muted">food logged</div></div>
   {% if t.eaten_pct is not none %}<div><div class="big">{{ t.eaten_pct|pct }}</div><div class="muted">eaten</div></div>{% endif %}
 </div>
-<h2>Entries · {{ day_data.day|dlong }}</h2>
-{% for capture in day_data.pending_captures %}
-  <section class="panel">
-    <div class="row head">
-      <div class="row entry-head">
-        {% if capture.served.thumb %}<img class="capture-thumb" src="{{ capture.served.thumb }}" alt="Served meal">{% endif %}
-        <div>
-          <div class="entry-time">{{ capture.served.created|hm }}</div>
-          <div class="entry-title">{{ capture.label or 'Captured meal' }}</div>
-          <p class="muted small">{{ 'Identifying food…' if capture.analysis and capture.analysis.status == 'identifying'
-                                    else 'Photo saved. Confirm foods and quantities to log nutrition.' }}</p>
-        </div>
-      </div>
-      <a class="btn ghost" href="{{ url_for('capture_detail', meal_id=capture.meal_id) }}">Review capture</a>
-    </div>
-  </section>
-{% endfor %}
 {% if day_data.meals %}
+<h2>Entries · {{ day_data.day|dlong }}</h2>
   {% for m in day_data.meals %}
   <section class="panel">
     <div class="row head">
@@ -66,7 +50,7 @@
             <td class="num">{{ item.carbs_g if item.carbs_g is not none else '–' }}</td>
             <td class="num">{{ item.fat_g if item.fat_g is not none else '–' }}</td>
             <td class="num">{{ item.eaten_pct|pct }}</td>
-            <td>{% if item.quantity in ('manual', 'weighed difference', 'image estimate') %}<span class="tag">{{ item.quantity }}</span>
+            <td>{% if item.quantity in ('manual', 'weighed difference', 'image estimate', 'reference portion') %}<span class="tag">{{ item.quantity }}</span>
                 {% elif item.quantity == 'scale' %}<span class="tag">measured (scale)</span>
                 {% elif item.quantity == 'mat' %}<span class="tag">estimated (mat)</span>
                 {% elif item.quantity == 'plate' %}<span class="tag">estimated (plate)</span>
@@ -88,22 +72,7 @@
     </div>
   </section>
   {% endfor %}
-{% else %}<div class="empty"><p>No meals logged for this day yet.</p>
-  {% if not day_data.pending_captures %}<a class="btn" href="{{ url_for('capture', resident_id=r.id) }}">Capture &amp; analyse a meal</a>{% endif %}</div>{% endif %}
-
-<h2>Last 7 days</h2>
-<div class="scroll"><table class="list">
-  <caption>Nutrition eaten</caption>
-  <thead><tr><th>Day</th><th class="num">Meals</th><th class="num">Calories</th><th class="num">Protein (g)</th><th class="num">Carbs (g)</th><th class="num">Fat (g)</th><th class="num">Eaten</th></tr></thead>
-  <tbody>{% for day in day_data.week %}
-    <tr><td>{{ day.day|dshort }}</td><td class="num">{{ day.entries }}</td>
-      <td class="num">{{ day.kcal if day.kcal is not none else '–' }}</td>
-      <td class="num">{{ day.protein_g if day.protein_g is not none else '–' }}</td>
-      <td class="num">{{ day.carbs_g if day.carbs_g is not none else '–' }}</td>
-      <td class="num">{{ day.fat_g if day.fat_g is not none else '–' }}</td>
-      <td class="num">{{ day.eaten_pct|pct }}</td></tr>
-  {% endfor %}</tbody>
-</table></div>
+{% endif %}
 
 <div class="grid2">
   <section><h3>Alerts</h3>

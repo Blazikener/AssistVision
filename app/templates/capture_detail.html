@@ -51,7 +51,7 @@ Stored in <code>{{ c.folder }}</code></p>
   {% elif estimation.get('status') == 'uncertain' %}<p>Photo estimate uncertain. {{ estimation.note }}</p>
   {% elif m.served and not m.cleared %}<p class="muted">Add a leftovers photo for a before-and-after estimate, or enter quantities manually.</p>
   {% endif %}
-  {% if review.get('draft') %}<p>Served foods saved. Confirm the consumed quantities when the meal is finished.</p>{% endif %}
+  {% if review.get('draft') %}<p role="status">The photo and your food choices are saved. Return here when you have the quantities.</p>{% endif %}
   {% if request.args.get('memory') %}<p role="status">{{ request.args.get('memory') }}</p>{% endif %}
   {% if remembered %}<p>Remembered food photo for {{ remembered.food_name }}.</p>{% endif %}
   {% if review.get('suggestions') and not review.get('served_empty') %}
@@ -70,7 +70,7 @@ Stored in <code>{{ c.folder }}</code></p>
     {% if m.analysis.status == 'identifying' %}<p class="muted">Identifying food…</p>
     {% elif m.analysis.status == 'identified' %}<p class="muted">Calculating quantity and nutrition…</p>
     {% elif m.analysis.status == 'confirmation_required' %}
-    <p>Confirm the food before saving nutrition. The recognizer ranks the whole photo. For mixed plates, search the catalog and add each food you ate.</p>
+    <p>Confirm the food before saving nutrition. Search the full catalog below and add each food or drink you had.</p>
     {% if m.analysis.error %}<p class="muted">{{ m.analysis.error }}</p>{% endif %}
     {% elif m.analysis.status == 'analysing' %}<p class="muted">Updating intake from leftovers…</p>
     {% elif m.analysis.status == 'error' or m.analysis.status == 'unavailable' %}<p class="muted">{{ m.analysis.error }}</p>
@@ -93,7 +93,7 @@ Stored in <code>{{ c.folder }}</code></p>
           <td class="num">{{ item.eaten_pct|pct }}</td>
           <td>{% if review.get('portions') and loop.index0 < review.portions|length %}
                 {% set part = review.portions[loop.index0] %}
-                <span class="tag">{{ part.method }}</span>
+                <span class="tag">{{ {'serving': 'typical serving', 'plate': 'estimated (plate)', 'mat': 'estimated (mat)'}.get(part.method, part.method) }}</span>
                 {% if part.served_g is not none %}<div>Served {{ '%g'|format(part.served_g) }} g</div>{% endif %}
                 {% if part.remaining_g is not none %}<div>Remaining {{ 'about ' if part.method == 'image estimate' }}{{ '%g'|format(part.remaining_g) }} g</div>{% endif %}
                 {% if part.served_g %}<div>{{ (100 * part.consumed_g / part.served_g)|pct }} consumed</div>{% endif %}
@@ -116,8 +116,9 @@ Stored in <code>{{ c.folder }}</code></p>
     {% endif %}
   {% else %}<p class="muted">Food analysis has not run yet.</p>{% endif %}
   {% if m.served and not review.get('served_empty') %}
+    <div id="food-editor">
     {% if meal %}
-      <details class="capture-food-editor">
+      <details class="capture-food-editor"{% if request.args.get('edit') == '1' %} open{% endif %}>
         <summary>Edit foods and quantities</summary>
         {% include "_meal_editor.html" %}
       </details>
@@ -125,6 +126,7 @@ Stored in <code>{{ c.folder }}</code></p>
       {% if not m.analysis or m.analysis.status != 'confirmation_required' %}<h3>Record manually</h3>{% endif %}
       {% include "_meal_editor.html" %}
     {% endif %}
+    </div>
   {% endif %}
   <div class="row">
     {% if not meal or meal.source not in ('scale', 'manual') %}

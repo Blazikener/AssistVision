@@ -15,6 +15,15 @@
   const nutrients = values => Object.entries(fields).map(([key, unit]) =>
     (values[key] == null ? "—" : format.format(values[key])) + " " + unit).join(" · ");
 
+  function defaultPortion(food) {
+    if (food.estimated_serving_g) return {
+      grams: food.estimated_serving_g, method: "serving",
+      label: `Estimated from the catalog serving${food.serving_unit ? " (" + food.serving_unit + ")" : ""}.`
+    };
+    if (food.serving_g) return {grams: food.serving_g, method: "serving", label: "Estimated from a typical serving."};
+    return {grams: food.reference_g, method: "reference portion", label: "Using the catalog reference portion."};
+  }
+
   let previewTimer;
   let previewVersion = 0;
   function showMicronutrients(details, values) {
@@ -61,9 +70,14 @@
     }
     const items = Array.from(list.children, row => {
       const selected = foods.get(row.querySelector(".food-choice").value);
+      const basis = row.querySelector("[name=portion_basis]");
+      if (selected && list.children.length > 1 && ["mat", "plate"].includes(basis?.value)) {
+        row.applyEstimate(defaultPortion(selected));
+      }
       const rawWeight = row.querySelector("[name=grams]").valueAsNumber;
-      const served = row.querySelector("[name=served_weight]")?.valueAsNumber ?? NaN;
+      let served = row.querySelector("[name=served_weight]")?.valueAsNumber ?? NaN;
       const left = row.querySelector("[name=remaining_weight]")?.valueAsNumber ?? NaN;
+      if (!estimate?.checked && !Number.isFinite(served)) served = Number(row.dataset.savedServed);
       let weight = rawWeight;
       let description = "";
       if (estimate?.checked && served >= 0 && !Number.isFinite(left) && !Number.isFinite(weight)) {
@@ -72,6 +86,9 @@
       } else if (!Number.isFinite(weight) && served >= left && left >= 0) {
         weight = served - left;
         description = "Consumed from measured weights ";
+      } else if (!estimate?.checked && !Number.isFinite(weight) && row.dataset.savedConsumed !== undefined) {
+        weight = Number(row.dataset.savedConsumed);
+        description = "Saved consumed ";
       }
       const grams = selected && weight >= (previewUrl ? 0 : .001) ? weight : null;
       const values = Object.fromEntries(Object.keys(fields).map(key => [key,
@@ -97,12 +114,54 @@
     const grams = row.querySelector("[name=grams]");
     const served = row.querySelector("[name=served_weight]");
     const remaining = row.querySelector("[name=remaining_weight]");
+    const basis = row.querySelector("[name=portion_basis]");
+    const portionSource = row.querySelector(".portion-source");
+    const itemId = row.querySelector("[name=meal_item_id]");
+    if (itemId) itemId.value = initial.item_id ?? "";
+    if (initial.grams != null && initial.item_id) row.dataset.savedConsumed = initial.grams;
+    if (initial.served_g != null && initial.item_id) row.dataset.savedServed = initial.served_g;
     let selected = initial.id || "";
     const existing = foods.get(selected);
     grams.value = initial.grams ?? (previewUrl ? "" : existing?.serving_g ?? "");
     if (served) served.value = initial.served_g ?? "";
     if (remaining) remaining.value = initial.remaining_g ?? "";
     if (!existing && initial.name) query.value = initial.name;
+
+    let revision = 0;
+    let followServed = Boolean(served && !itemId?.value && initial.grams == null);
+    function syncConsumed() {
+      if (!followServed) return;
+      grams.value = estimate?.checked || served.value === "" ? "" :
+        Math.max(0, Math.round((served.valueAsNumber - (remaining.valueAsNumber || 0)) * 1000) / 1000);
+    }
+    row.syncConsumed = syncConsumed;
+    row.applyEstimate = ({grams: amount, method, label}) => {
+      served.value = amount;
+      basis.value = method;
+      portionSource.textContent = label;
+      syncConsumed();
+    };
+    async function estimatePortion() {
+      const token = ++revision;
+      const food = foods.get(selected);
+      if (!served || !food || itemId?.value) return;
+      followServed = true;
+      remaining.value = "";
+      row.applyEstimate(defaultPortion(food));
+      recalculate();
+      if (!food.id.startsWith("legacy:") || list.children.length !== 1) return;
+      try {
+        const response = await fetch(form.dataset.estimate + "?" + new URLSearchParams({food_id: food.id}));
+        if (!response.ok) return;
+        const portion = await response.json();
+        if (token !== revision || !row.isConnected || list.children.length !== 1 || portion.grams == null) return;
+        row.applyEstimate({...portion, label: portion.method === "mat" ?
+          "Estimated from the photo using the marker mat." : "Estimated from the plate outline in the photo."});
+        recalculate();
+      } catch (_) {
+        // Keep the serving estimate if the photo estimate is unavailable.
+      }
+    }
 
     function filter() {
       const term = query.value.trim().toLowerCase();
@@ -135,13 +194,26 @@
       }
     });
     choice.addEventListener("change", () => {
-      if (previewUrl && selected && choice.value !== selected) {
+      revision++;
+      if (previewUrl && !itemId?.value && selected && choice.value !== selected) {
         for (const input of [grams, served, remaining]) input.value = "";
+        basis.value = "";
+        portionSource.textContent = "";
       }
       selected = choice.value;
       recalculate();
+      estimatePortion();
     });
-    for (const input of [grams, served, remaining].filter(Boolean)) input.addEventListener("input", recalculate);
+    for (const input of [grams, served, remaining].filter(Boolean)) input.addEventListener("input", () => {
+      revision++;
+      if (basis) {
+        basis.value = "";
+        portionSource.textContent = "";
+      }
+      if (input === grams) followServed = false;
+      else syncConsumed();
+      recalculate();
+    });
     row.querySelector(".remove-food").addEventListener("click", () => {
       row.remove();
       recalculate();
@@ -149,6 +221,10 @@
     });
     filter();
     list.append(row);
+    if (existing && followServed) {
+      if (served.value === "") estimatePortion();
+      else syncConsumed();
+    }
     recalculate();
     if (focus) query.focus();
     return row;
@@ -158,7 +234,10 @@
   if (initial.length) initial.forEach(item => addRow(item));
   else addRow();
   $("addFood").onclick = () => addRow({}, true);
-  estimate?.addEventListener("change", recalculate);
+  estimate?.addEventListener("change", () => {
+    for (const row of list.children) row.syncConsumed();
+    recalculate();
+  });
 
   const dialog = $("customDialog");
   const custom = $("customForm");

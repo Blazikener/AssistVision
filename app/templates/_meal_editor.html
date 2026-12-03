@@ -1,6 +1,7 @@
 <form id="mealForm" method="post" enctype="multipart/form-data"
       action="{{ url_for('manual_meal', meal_id=capture.meal_id) if capture else request.path }}"
-      {% if capture %}data-preview="{{ url_for('micronutrient_preview') }}"{% endif %}>
+      {% if capture %}data-preview="{{ url_for('micronutrient_preview') }}"
+      data-estimate="{{ url_for('capture_portion_estimate', meal_id=capture.meal_id) }}"{% endif %}>
     <div class="form">
       <label>Meal label (optional) <input name="label" value="{{ label or '' }}" maxlength="160"></label>
       {% if not capture %}
@@ -8,7 +9,8 @@
       {% endif %}
     </div>
     {% if capture %}
-    <p>Enter the consumed weight, or enter both measured weights. If food was discarded, enter the amount actually eaten.</p>
+    {% if meal %}<p>Weight changes are optional for existing foods. New items need a consumed weight or both measured weights.</p>
+    {% else %}<p>Select each food to fill in an estimated weight. The app assumes the full serving was eaten until you change it or add leftovers.</p>{% endif %}
     {% if review.get('estimate', {}).get('status') == 'estimated' %}
     <label><input type="checkbox" name="use_image_portion" value="yes" data-remaining="{{ review.estimate.remaining_pct }}">
       Use the photo estimate for one food. Enter its served weight and leave the other weights blank.</label>
@@ -33,23 +35,27 @@
     {% endif %}
     <div><button class="btn" type="submit">{{ 'Confirm and save meal nutrition' if capture else 'Save meal' }}</button></div>
     {% if capture and not meal %}
-    <div><button class="btn ghost" type="submit" name="save_draft" value="yes" formnovalidate>Save served foods for later</button></div>
+    <div><button class="btn ghost" type="submit" name="save_draft" value="yes" formnovalidate>Save photo and foods for later</button></div>
+    <p class="muted small">Saves a draft you can reopen from Captures. Nutrition is logged when you confirm the meal.</p>
     {% endif %}
     <p id="mealError" role="alert"></p>
 </form>
 <template id="foodRow">
   <fieldset class="meal-food">
     <legend>Food item</legend>
+    {% if meal %}<input type="hidden" name="meal_item_id">{% endif %}
     <div class="form">
-      <label>Search foods <input class="food-query" type="search" placeholder="Type part of a food name" autocomplete="off"></label>
+      <label>Search foods <input class="food-query" type="search" placeholder="e.g. tea, rice, banana" autocomplete="off"></label>
       <label>Food <select name="food_id" class="food-choice" required></select></label>
       {% if capture %}
+      <input type="hidden" name="portion_basis">
       <label>Served weight (g) <input name="served_weight" type="number" min="0" max="1000000" step="any"></label>
       <label>Remaining weight (g) <input name="remaining_weight" type="number" min="0" max="1000000" step="any"></label>
       {% endif %}
       <label>Consumed weight (g) <input name="grams" type="number" min="{{ 0 if capture else '.001' }}" max="1000000" step="any" {% if not capture %}required{% endif %}></label>
     </div>
     <p class="muted small food-source"></p>
+    {% if capture %}<p class="muted small portion-source" aria-live="polite"></p>{% endif %}
     <p class="food-nutrition"></p>
     {% if capture %}<details class="food-micros" hidden><summary>Item micronutrients</summary><ul></ul></details>{% endif %}
     <button type="button" class="btn ghost remove-food">Remove food</button>

@@ -140,8 +140,8 @@
         "muted small"));
     }
     const actions = element("div", null, "row");
-    const open = element("a", "Open entry", "btn ghost");
-    open.href = `/capture/m/${encodeURIComponent(capture.meal_id)}`;
+    const open = element("a", "Edit foods and quantities", "btn ghost");
+    open.href = `/capture/m/${encodeURIComponent(capture.meal_id)}?edit=1#food-editor`;
     actions.append(open);
     card.append(actions);
   }
@@ -175,9 +175,9 @@
           } else if (status === "done") {
             message = "Saved to the dashboard.";
           } else if (status === "confirmation_required") {
-            message = "Open the entry to confirm the food and enter quantities.";
+            message = "Photo saved to Pending Review on the dashboard.";
           } else if (status === "error" || status === "unavailable") {
-            message = "Analysis finished with a problem. Open the entry to retry or enter foods manually.";
+            message = "Photo saved to Pending Review. Automatic analysis was unavailable or did not finish.";
           }
           if (message) {
             output.textContent = message;

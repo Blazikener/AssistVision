@@ -4,6 +4,7 @@
 <div class="row head">
   <div><h1>{{ r.name }}</h1><p class="muted">{{ selected|dlong }}{% if r.age %} · {{ r.age }} years old{% endif %}</p></div>
   <div class="row">
+    <a class="btn ghost" href="{{ url_for('pending_review', rid=r.id, day=selected.isoformat()) }}">Pending Review<span id="pendingCount" aria-live="polite"{% if not day_data.pending_count %} hidden{% endif %}>{% if day_data.pending_count %} ({{ day_data.pending_count }}){% endif %}</span></a>
     <a class="btn" href="{{ url_for('capture', resident_id=r.id) }}">Capture &amp; analyse</a>
     <a class="btn" href="{{ url_for('manual_meal', rid=r.id, day=selected.isoformat()) }}">Add meal manually</a>
     <a class="btn ghost" href="{{ url_for('resident_edit', rid=r.id) }}">Profile &amp; goals</a>
@@ -23,6 +24,7 @@
 <script>
 (() => {
   const box = document.getElementById("dashboardData"), picker = document.getElementById("dayPicker");
+  const pendingCount = document.getElementById("pendingCount");
   picker.onchange = () => {
     const url = new URL(location.href);
     url.searchParams.set("day", picker.value);
@@ -33,7 +35,12 @@
     try {
       const response = await fetch(`{{ url_for('dashboard_data_route', rid=r.id) }}?day=${encodeURIComponent(picker.value)}`,
         {cache: "no-store"});
-      if (response.ok) box.innerHTML = await response.text();
+      if (response.ok) {
+        box.innerHTML = await response.text();
+        const count = Number(response.headers.get("X-Pending-Review-Count"));
+        pendingCount.textContent = count > 0 ? ` (${count})` : "";
+        pendingCount.hidden = !(count > 0);
+      }
     } catch (_) {}
   }
   setInterval(refresh, 5000);

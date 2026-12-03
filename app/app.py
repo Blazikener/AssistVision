@@ -588,12 +588,6 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
         captures = {capture["meal_id"]: capture for capture in
                     capture_rows(rid, include_unassigned=rid == profile_id())}
-        pending_captures = [
-            capture for capture in captures.values()
-            if (served := capture.get("served")) and served["created"][:10] == selected.isoformat()
-            and served["recorded_source"] is None and not served["served_empty"]
-        ]
-
         def meals_for(start_day, end_day):
             rows = db().execute(
                 "SELECT * FROM meals WHERE resident_id = ? AND substr(served_at, 1, 10) >= ? "
@@ -617,6 +611,14 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             return meals
 
         day_meals = meals_for(selected, selected)
+        incomplete = {
+            meal["capture_id"] for meal in day_meals
+            if meal["capture_id"] and (not meal["items"] or any(
+                item["grams"] is None or item["eaten_pct"] is None for item in meal["items"]
+            ))
+        }
+        day_meals = [meal for meal in day_meals if meal["capture_id"] not in incomplete]
+        pending_count = len(pending_review_captures(captures.values()))
         all_items = [item for meal in day_meals for item in meal["items"]]
         def measured(meal):
             return (meal["source"] != "camera" or meal["left_g"] > 0
@@ -631,22 +633,6 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                       "carbs_g": totals(all_items, "carbs_g", eaten=True),
                       "fat_g": totals(all_items, "fat_g", eaten=True),
                       "eaten_pct": 100 * eaten / served if day_measured and served else None}
-        first_day = selected - timedelta(days=6)
-        recent = meals_for(first_day, selected)
-        week = []
-        for offset in range(7):
-            day = first_day + timedelta(days=offset)
-            entries = [meal for meal in recent if meal["served_at"][:10] == day.isoformat()]
-            measured_entries = [meal for meal in entries if measured(meal)]
-            total_served = sum(meal["served_g"] for meal in measured_entries)
-            total_eaten = sum(meal["served_g"] - meal["left_g"] for meal in measured_entries)
-            item_rows = [item for meal in entries for item in meal["items"]]
-            week.append({"day": day.isoformat(), "entries": len(entries),
-                         "kcal": totals(item_rows, "kcal", eaten=True),
-                         "protein_g": totals(item_rows, "protein_g", eaten=True),
-                         "carbs_g": totals(item_rows, "carbs_g", eaten=True),
-                         "fat_g": totals(item_rows, "fat_g", eaten=True),
-                         "eaten_pct": 100 * total_eaten / total_served if measured_entries and total_served else None})
         contacts = [dict(row) for row in db().execute(
             "SELECT * FROM contacts WHERE resident_id = ? ORDER BY role, name", (rid,))]
         alerts = [dict(row) for row in db().execute(
@@ -657,9 +643,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                      "pct": min(100, round(100 * (totals_day[key] or 0) / targets[key]))}
                     for key, label, unit in (("kcal", "Calories", "kcal"), ("protein_g", "Protein", "g"),
                                              ("carbs_g", "Carbs", "g"), ("fat_g", "Fat", "g"))]
-        return {"day": selected.isoformat(), "meals": day_meals, "totals": totals_day, "progress": progress,
-                "pending_captures": pending_captures,
-                "week": week, "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
+        return {"day": selected.isoformat(), "meals": day_meals, "pending_count": pending_count,
+                "totals": totals_day, "progress": progress,
+                "contacts": contacts, "alerts": alerts, "summary": summary(resident(rid))}
 
     @app.get("/r/<int:rid>/data")
     def dashboard_data_route(rid):
@@ -667,7 +653,22 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             selected = date.fromisoformat(request.args.get("day", "")) if request.args.get("day") else now()
         except ValueError:
             selected = now()
-        return render_template("_dashboard_data.html", day_data=dashboard_data(rid, selected), r=resident(rid))
+        day_data = dashboard_data(rid, selected)
+        response = make_response(render_template("_dashboard_data.html", day_data=day_data, r=resident(rid)))
+        response.headers["X-Pending-Review-Count"] = str(day_data["pending_count"])
+        return response
+
+    def pending_review_captures(captures):
+        return [capture for capture in captures
+                if (served := capture.get("served")) and not served["served_empty"]
+                and (served["recorded_source"] is None or served["recorded_incomplete"])]
+
+    @app.get("/r/<int:rid>/pending-review")
+    def pending_review(rid):
+        r = resident(rid)
+        captures = capture_rows(rid, include_unassigned=rid == profile_id())
+        return render_template("pending_review.html", r=r, today=now(),
+                               pending=pending_review_captures(captures), day=request.args.get("day"))
 
     @app.post("/r/<int:rid>/meals")
     def add_meal(rid):
@@ -755,6 +756,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         rid = int(rid) if str(rid or "").isdigit() else None
         if rid is not None and db().execute("SELECT 1 FROM residents WHERE id = ?", (rid,)).fetchone() is None:
             abort(make_response(jsonify(error="unknown resident"), 400))
+        if phase == "served" and rid is None:
+            rid = profile_id()
         label = str(f.get("label", "")).strip()[:200]
         if phase == "cleared":  # the cleared burst belongs to the served burst's resident and dish
             served = db().execute("SELECT resident_id, label FROM captures WHERE meal_id = ? AND phase = 'served'",
@@ -923,10 +926,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             review_set(meal_id, suggestions=personalized)
         if not foods:
             raise ValueError("no food identified")
-        pending = review or not app.config["LEGACY_PORTION"]
+        pending = review or bool(review_of(meal_id).get("draft"))
         save_analysis(meal_id, "identified", foods=foods, needs_confirmation=pending,
                       items=previous.get("items") if review else None)
-        return (None if review else foods), image
+        return (None if pending else foods), image
 
     def item_regions(image, clusters, plate_items):
         plate_view, _method = plate_items.view(image)
@@ -1076,7 +1079,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         if phase == "cleared" and (not app.config["LEGACY_PORTION"] or capture_is_manual(meal_id)):
             refresh_portion_review(meal_id)
             return
-        if capture_is_manual(meal_id) or review_of(meal_id).get("served_empty"):
+        if db().execute("SELECT 1 FROM meals WHERE capture_id = ? AND source IN ('manual', 'scale')",
+                        (meal_id,)).fetchone() or review_of(meal_id).get("served_empty"):
             return
         tools = analysis_tools()
         if tools is None:
@@ -1090,8 +1094,9 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             if not force and current and current["status"] == "done":
                 return
             foods, image = identify_served(meal_id, cv2, food_id)
-            if foods and app.config["LEGACY_PORTION"]:
-                analyse_served(meal_id, image, foods, food_id, plate_items)
+            if foods:
+                analyse_served(meal_id, image, foods, food_id, plate_items,
+                               previous_items=current.get("items") if current and force else None)
         elif phase == "cleared":
             if (analysis_data(meal_id) or {}).get("needs_confirmation"):
                 return
@@ -1209,19 +1214,22 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     def capture_rows(rid=None, *, include_unassigned=False):
         sync_captures()
-        q = ("SELECT c.*, r.name AS resident, linked.served_g AS recorded_served_g, "
+        q = ("SELECT c.*, r.id AS owner_id, r.name AS resident, linked.served_g AS recorded_served_g, "
              "linked.left_g AS recorded_left_g, linked.source AS recorded_source, "
+             "linked.id IS NOT NULL AND (NOT EXISTS (SELECT 1 FROM meal_items WHERE meal_id = linked.id) "
+             "OR EXISTS (SELECT 1 FROM meal_items WHERE meal_id = linked.id "
+             "AND (grams IS NULL OR eaten_pct IS NULL))) AS recorded_incomplete, "
              "a.updated AS analysis_updated, a.status AS analysis_status, "
              "a.foods AS analysis_foods, a.items AS analysis_items, a.method AS analysis_method, "
              "a.eaten_pct AS analysis_eaten_pct, a.protein_g AS analysis_protein_g, a.kcal AS analysis_kcal, "
              "a.carbs_g AS analysis_carbs_g, a.fat_g AS analysis_fat_g, a.grams AS analysis_grams, "
              "a.error AS analysis_error, a.needs_confirmation, cr.estimate AS portion_review, cr.served_empty "
-             "FROM captures c LEFT JOIN residents r ON r.id = c.resident_id "
-             "LEFT JOIN meals linked ON linked.capture_id = c.meal_id "
+             "FROM captures c LEFT JOIN meals linked ON linked.capture_id = c.meal_id "
+             "LEFT JOIN residents r ON r.id = coalesce(c.resident_id, linked.resident_id) "
              "LEFT JOIN analyses a ON a.meal_id = c.meal_id "
              "LEFT JOIN capture_reviews cr ON cr.meal_id = c.meal_id")
         if rid is not None:
-            q += " WHERE c.resident_id = ?"
+            q += " WHERE r.id = ?"
             if include_unassigned:
                 q += " OR (c.resident_id IS NULL AND linked.id IS NULL)"
         q += " ORDER BY c.created DESC"
@@ -1240,7 +1248,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 m["analysis"] = {"status": "done", "method": "manual", "items": [], "foods": []}
             elif c["analysis_status"] is not None:
                 m["analysis"] = {"updated": c["analysis_updated"],
-                                 "status": "confirmation_required" if c["needs_confirmation"] else c["analysis_status"],
+                                 "status": "confirmation_required" if c["needs_confirmation"] and c["analysis_status"] == "identified" else c["analysis_status"],
                                  "foods": json.loads(c["analysis_foods"]) if c["analysis_foods"] else [],
                                  "items": json.loads(c["analysis_items"]) if c["analysis_items"] else [],
                                  "method": c["analysis_method"], "eaten_pct": c["analysis_eaten_pct"],
@@ -1248,7 +1256,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                  "carbs_g": c["analysis_carbs_g"], "fat_g": c["analysis_fat_g"],
                                  "grams": c["analysis_grams"], "error": c["analysis_error"]}
             m["resident"] = m["resident"] or c["resident"]
-            m["resident_id"] = m["resident_id"] or c["resident_id"]
+            m["resident_id"] = m["resident_id"] or c["owner_id"]
             m["label"] = m["label"] or c["label"]
         return sorted(meals.values(), key=lambda m: m["created"], reverse=True)
 
@@ -1275,7 +1283,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
     def api_captures():
         return jsonify(capture_rows())
 
-    def manual_items(form, catalog, review=None):
+    def manual_items(form, catalog, review=None, saved=None):
         ids, amounts = form.getlist("food_id"), form.getlist("grams")
         if review is not None and not amounts:
             amounts = [""] * len(ids)
@@ -1283,7 +1291,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             raise ValueError("Enter at least one food and a consumed weight for each item.")
         if any(food_id not in catalog for food_id in ids):
             raise ValueError("Select each food from the catalog.")
-        portions = portion_review.quantities(form, len(ids), review.get("estimate", {})) if review is not None else []
+        portions = portion_review.quantities(form, len(ids), review.get("estimate", {}), saved) if review is not None else []
         if review and review.get("cleared_empty") and any((part["remaining_g"] or 0) > 0 for part in portions):
             raise ValueError("Clear the empty leftovers confirmation before entering remaining food.")
         grams = [part["consumed_g"] for part in portions] if portions else [
@@ -1298,6 +1306,27 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             return jsonify(error=str(error)), 400
         return jsonify(items=[item["micronutrients"] for item in items],
                        total=meal_catalog.micronutrient_totals(items))
+
+    @app.get("/capture/m/<meal_id>/portion-estimate")
+    def capture_portion_estimate(meal_id):
+        if not MEAL_ID.fullmatch(meal_id):
+            abort(404)
+        food_id = request.args.get("food_id", "")
+        if food_id.startswith("legacy:"):
+            name = food_id.removeprefix("legacy:")
+            food = next((f for f in load_foods(app.config["FOODS"]) if f["name"].casefold() == name), None)
+            if food and food["g_per_cm2"]:
+                import cv2
+                from plate_items import items_on_plate
+                try:
+                    regions = items_on_plate(centre_frame(cv2, meal_id, "served"), 1)
+                    if regions:
+                        region = regions[0]
+                        grams = nutrition(food, region["area_cm2"] * food["g_per_cm2"])["grams"]
+                        return jsonify(grams=grams, method=region["method"])
+                except (OSError, ValueError, cv2.error):
+                    pass
+        return jsonify(grams=None)
 
     def meal_editor_context(*, capture=None, meal=None, items=(), suggestions=(), preferred_food=None):
         catalog = food_catalog()
@@ -1318,13 +1347,10 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         else:
             for index, item in enumerate(items):
                 food_id = item["food_id"] or "legacy:" + item["name"].casefold()
-                known = (item["quantity"] in ("manual", "scale", "weighed difference", "image estimate")
-                         and item["grams"] is not None and item["eaten_pct"] is not None)
                 part = saved_portions[index] if len(saved_portions) == len(items) else {}
-                if item["quantity"] == "scale" and known and not part:
-                    part = {"served_g": item["grams"], "remaining_g": round(item["grams"] * (1 - item["eaten_pct"] / 100), 3)}
-                initial.append({"id": food_id, "name": item["name"],
-                                "grams": round(item["grams"] * item["eaten_pct"] / 100, 3) if known else None, **part})
+                weights = portion_review.saved_quantity(item, part)
+                initial.append({"id": food_id, "name": item["name"], "item_id": item["id"],
+                                **({**weights, "grams": weights["consumed_g"]} if weights else {})})
             if initial and label == ", ".join(item["name"] for item in initial):
                 label = ""
         if capture and not meal and not initial and label:
@@ -1376,7 +1402,24 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                                   (rid, request.form.get("label", "").strip() or capture["label"], meal_id))
                         d.commit()
                         return jsonify(location=url_for("capture_detail", meal_id=meal_id))
-                    items, portions = manual_items(request.form, by_id, review)
+                    saved = None
+                    item_ids = request.form.getlist("meal_item_id")
+                    if linked and item_ids:
+                        current_items = d.execute("SELECT * FROM meal_items WHERE meal_id = ? ORDER BY id",
+                                                  (linked["id"],)).fetchall()
+                        prior = review.get("portions", [])
+                        current_weights = {
+                            str(item["id"]): portion_review.saved_quantity(
+                                item, prior[index] if len(prior) == len(current_items) else None)
+                            for index, item in enumerate(current_items)
+                        }
+                        used_ids = [item_id for item_id in item_ids if item_id]
+                        if (len(item_ids) != len(request.form.getlist("food_id"))
+                                or len(used_ids) != len(set(used_ids))
+                                or any(item_id not in current_weights for item_id in used_ids)):
+                            raise ValueError("This meal has changed. Reopen the entry and try again.")
+                        saved = [current_weights.get(item_id) for item_id in item_ids]
+                    items, portions = manual_items(request.form, by_id, review, saved)
                     remember = request.form.get("remember_food") == "yes"
                     if remember and (not capture or len(items) != 1):
                         raise ValueError("Only a photo confirmed to show one food can be remembered.")
@@ -1499,6 +1542,12 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
 
     @app.get("/capture/m/<meal_id>")
     def capture_detail(meal_id):
+        if request.args.get("processing"):
+            with pending_analyses_lock:
+                running = any(key[0] == meal_id for key in pending_analyses)
+            if running:
+                return render_template("analysis_progress.html", today=now())
+            return redirect(url_for("capture_detail", meal_id=meal_id))
         m = next((x for x in capture_rows() if x["meal_id"] == meal_id), None)
         if m is None:
             abort(404)
@@ -1552,11 +1601,16 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
             food = next((food for food in catalog if food["id"] == "legacy:" + choice.casefold()), None)
         if food is None:
             abort(400, "Choose a food from the catalog.")
+        choices = list(dict.fromkeys(value.strip().casefold() for value in request.form.getlist("food") if value.strip()))
+        legacy_names = {item["name"].casefold() for item in load_foods(app.config["FOODS"])}
+        estimate = request.form.get("estimate") == "yes"
+        if estimate and (not 1 <= len(choices) <= 6 or any(name not in legacy_names for name in choices)):
+            abort(400, "Choose foods from the catalog.")
         with analysis_lock(meal_id):
             current = analysis_data(meal_id)
             if not current or not current["needs_confirmation"] or capture_is_manual(meal_id):
                 abort(409, "This capture is not awaiting confirmation.")
-            if not app.config["LEGACY_PORTION"] or not food["id"].startswith("legacy:"):
+            if not estimate and (not app.config["LEGACY_PORTION"] or not food["id"].startswith("legacy:")):
                 return redirect(url_for("manual_meal", meal_id=meal_id, food=food["id"]))
             name = food["id"].removeprefix("legacy:")
             tools = analysis_tools()
@@ -1564,7 +1618,7 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
                 abort(503, unavailable_message)
             cv2, food_id, plate_items = tools
             image = centre_frame(cv2, meal_id, "served")
-            analyse_served(meal_id, image, [{"name": name, "score": None}], food_id, plate_items,
+            analyse_served(meal_id, image, [{"name": n, "score": None} for n in (choices if estimate else [name])], food_id, plate_items,
                            previous_items=current["items"])
             if db().execute("SELECT 1 FROM captures WHERE meal_id = ? AND phase = 'cleared'",
                             (meal_id,)).fetchone():
@@ -1655,7 +1709,8 @@ def create_app(db_path: str | None = None, today: date | None = None, meals_root
         if not MEAL_ID.match(meal_id) or db().execute("SELECT 1 FROM captures WHERE meal_id = ?", (meal_id,)).fetchone() is None:
             abort(404)
         dispatch_reanalysis(meal_id)
-        return redirect(url_for("capture_detail", meal_id=meal_id))
+        return redirect(url_for("capture_detail", meal_id=meal_id, processing=1) if app.config["ANALYSE"] == "thread"
+                        else url_for("capture_detail", meal_id=meal_id))
 
     @app.post("/capture/m/<meal_id>/unrecord")
     def capture_unrecord(meal_id):

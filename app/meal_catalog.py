@@ -91,9 +91,13 @@ def indb_catalog(path):
             code, name = row["food_code"].strip(), row["food_name"].strip()
             if not code or not name or code in foods:
                 raise ValueError("The Anuvaad catalog contains an invalid or duplicate food code.")
+            kcal = number(row["energy_kcal"], "Energy")
+            serving_kcal = number(row.get("unit_serving_energy_kcal") or "", "Serving energy")
+            serving_g = round(100 * serving_kcal / kcal, 1) if kcal and serving_kcal else None
             foods[code] = {
                 "id": f"indb:{code}", "name": name, "alias": row["normalized_food_name"].replace("_", " "),
-                "serving_g": None, "reference_g": 100, "nutrition_source": INDB_SOURCE,
+                "serving_g": None, "estimated_serving_g": serving_g, "serving_unit": row.get("servings_unit") or "",
+                "reference_g": 100, "nutrition_source": INDB_SOURCE,
                 **{key: number(row[column], column) for key, column in INDB_MACROS.items()},
                 "micronutrients": [{"name": label, "unit": "µg" if column.endswith("_ug") else "mg",
                                     "value": number(row[column], column)}

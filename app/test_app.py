@@ -769,9 +769,7 @@ def test_dashboard_eaten_percent_excludes_unmeasured_camera_meals():
 
     fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
     assert b'<div class="muted">eaten</div>' not in fragment
-    assert re.search(
-        rb'<tr><td>[^<]*</td>\s*<td class="num">1</td>\s*'
-        rb'(?:<td class="num">\xe2\x80\x93</td>\s*){5}</tr>', fragment)
+    assert b'<div class="big">1</div><div class="muted">meals logged</div>' in fragment
 
 
 def test_dashboard_nutrition_totals_are_eaten_weighted():
@@ -785,8 +783,6 @@ def test_dashboard_nutrition_totals_are_eaten_weighted():
     fragment = c.get(f"/r/{rid}/data?day={TODAY.isoformat()}").data
     assert re.search(rb'<div class="goal-label">Calories</div>\s*<div class="goal-value"><span class="big">50</span>', fragment)
     assert b"1750 kcal to go" in fragment
-    assert b"<caption>Nutrition eaten</caption>" in fragment
-    assert re.search(rb'<tr><td>[^<]*</td>\s*<td class="num">1</td>\s*<td class="num">50</td>', fragment)
     assert re.search(rb'<tr class="total">.*?<th class="num">100</th>', fragment, re.S)
 
 
@@ -844,7 +840,7 @@ INSERT INTO meal_items (meal_id, name, protein_g, eaten_pct) VALUES (3, 'Idli', 
     assert rows[3]["grams"] == nutrition(idli, idli["serving_g"])["grams"]
 
 
-def test_three_served_captures_are_dashboard_entries():
+def test_three_served_captures_appear_on_dashboard_and_in_records():
     import cv2
     import food_id
     import numpy as np
@@ -876,8 +872,10 @@ def test_three_served_captures_are_dashboard_entries():
         page = c.get(f"/r/1?day={day}")
         fragment = c.get(f"/r/1/data?day={day}")
         assert page.status_code == fragment.status_code == 200
-        assert b"Rice" in page.data and b"Rice" in fragment.data
         assert all(label.encode() in fragment.data for label in labels)
+        assert b"Last 7 days" not in page.data and b"Last 7 days" not in fragment.data
+        records = c.get("/records/meals.csv").data
+        assert all(label.encode() in records for label in labels)
         assert b"kcal,protein_g,carbs_g,fat_g" in c.get("/records/meals.csv").data
     finally:
         (food_id.available, food_id.identify, food_id.classify_regions,
